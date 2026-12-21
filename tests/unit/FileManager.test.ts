@@ -42,9 +42,28 @@ describe("FileManager", () => {
     const fm = new FileManager({ storagePath: dir, lock: false });
     await fm.ensureStorage();
     const meta = JSON.parse(await readFile(join(dir, "meta.json"), "utf8"));
-    expect(meta.schemaVersion).toBe(1);
+    expect(meta.schemaVersion).toBe(2);
     expect(typeof meta.kdfSalt).toBe("string");
     expect(Buffer.from(meta.kdfSalt, "base64")).toHaveLength(16);
+  });
+
+  it("updateSchemaVersion upgrades meta.json atomically while preserving kdfSalt and createdAt", async () => {
+    const dir = await tmp();
+    const original = {
+      format: "statereplay",
+      schemaVersion: 1,
+      createdAt: 12345,
+      kdfSalt: Buffer.alloc(16, 7).toString("base64"),
+    };
+    await writeFile(join(dir, "meta.json"), `${JSON.stringify(original)}\n`);
+    const fm = new FileManager({ storagePath: dir, lock: false });
+    await fm.updateSchemaVersion(2);
+    const updated = JSON.parse(await readFile(join(dir, "meta.json"), "utf8"));
+    expect(updated).toEqual({ ...original, schemaVersion: 2 });
+    // Calling again is a no-op and never downgrades.
+    await fm.updateSchemaVersion(1);
+    const afterNoop = JSON.parse(await readFile(join(dir, "meta.json"), "utf8"));
+    expect(afterNoop.schemaVersion).toBe(2);
   });
 
   it("appendLine('a') then appendLine('b') yields exactly 'a\\nb\\n'", async () => {

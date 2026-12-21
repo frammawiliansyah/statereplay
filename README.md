@@ -152,6 +152,8 @@ Each line's payload is encrypted with AES-256-GCM. You can pass a raw 32-byte ke
 
 The record's `id` and timestamp are authenticated along with the payload, so a ciphertext can't be moved under a different `id` or replayed with a new timestamp, the tag check fails. And once a `secretKey` is configured, a plaintext line in that log is treated as corrupt rather than trusted, so nobody can inject state without the key.
 
+Every v2 log line also carries a monotonic `seq` number and a chained `hash` (`HMAC-SHA256` with a domain-separated key derived from `secretKey` whenever `secretKey` is set, even if `encrypt` is `false`; plain `SHA-256` when no `secretKey` is configured). Replay verifies the chain so deleted, duplicated, reordered, or edited lines are treated as corrupt under `tolerantReplay`. Existing v1 logs without a chain still open cleanly and start chaining from `seq: 1` on the next append. Calling `compact()` rewrites the chain from a checkpoint line at `seq: 1` (see [ADR 004](./docs/adr/004-log-integrity-chain.md)).
+
 ## Express dashboard
 
 There's a small Express integration under `statereplay/express` for looking at live state. `express` is an optional peer dependency, imported for its types only, so this entry point adds nothing to your runtime if you skip it.
@@ -218,6 +220,7 @@ No library is free, so here's what you're signing up for:
 - **Single host.** The lock is built on an `O_EXCL` lockfile, which isn't reliable on NFS and similar network filesystems. This is not a distributed lock.
 - **The log grows until you compact it.** It's append-only and replay is O(n) in the number of transitions. Call `compact()` or set `autoCompact: { minBytes, ratio }` to keep only the latest line per id, but note that compaction permanently discards the older transitions. Writes pause briefly while it runs. See [ADR 005](./docs/adr/005-log-compaction.md).
 - **Recovery plays it safe.** If a crash truncates a `SUCCESS` line, replay falls back to the prior `PROCESSING`, so a guarded step runs again rather than getting skipped. That's intentional, but it does mean your steps need to be idempotent.
+- **Tail truncation is undetectable locally.** The integrity chain catches deleted, duplicated, reordered, and middle-corrupted lines, but dropping complete lines from the very end of the log cannot be detected without an external anchor. When `secretKey` is not set, plain SHA-256 detects accidental damage only, not deliberate edits by someone with write access. See [ADR 004](./docs/adr/004-log-integrity-chain.md).
 - **Windows hardening is thinner.** The POSIX permission bits StateReplay sets are a no-op on Windows, so file access falls back to filesystem ACLs.
 
 ## Contributing

@@ -1,4 +1,12 @@
-import { createCipheriv, createDecipheriv, randomBytes, scryptSync } from "node:crypto";
+import {
+  createCipheriv,
+  createDecipheriv,
+  createHash,
+  createHmac,
+  randomBytes,
+  scryptSync,
+  timingSafeEqual,
+} from "node:crypto";
 import { StateReplayDecryptError } from "./errors.js";
 
 /**
@@ -13,6 +21,11 @@ import { StateReplayDecryptError } from "./errors.js";
 const ALGORITHM = "aes-256-gcm";
 const IV_BYTES = 12;
 const KEY_BYTES = 32;
+const CHAIN_KEY_CONTEXT = "statereplay:chain-key:v2";
+const HASH_HEX_REGEX = /^[0-9a-f]{64}$/;
+
+/** Initial previous-hash anchor (32 zero bytes in hex) for the start of a log chain. */
+export const GENESIS_HASH = "0".repeat(64);
 
 export interface EncryptedBlob {
   /** base64, 12 bytes. */
@@ -47,6 +60,35 @@ export class CryptoUtil {
    */
   static aad(v: number, id: string, ts: number): Buffer {
     return Buffer.from(`${v}|${id}|${ts}`, "utf8");
+  }
+
+  /**
+   * Derive a domain-separated 32-byte key for HMAC-SHA256 log chaining so the
+   * integrity chain never reuses the AES-GCM encryption key directly.
+   */
+  static deriveChainKey(key: Buffer): Buffer {
+    return createHmac("sha256", key).update(CHAIN_KEY_CONTEXT, "utf8").digest();
+  }
+
+  /**
+   * Compute a chained digest for a single log entry:
+   * HMAC-SHA256(chainKey, prevHash || "|" || seq || "|" || line) when `chainKey`
+   * is provided, or plain SHA-256 otherwise.
+   */
+  static chainHash(prevHash: string, seq: number, line: string, chainKey?: Buffer): string {
+    const input = `${prevHash}|${seq}|${line}`;
+    if (chainKey !== undefined) {
+      return createHmac("sha256", chainKey).update(input, "utf8").digest("hex");
+    }
+    return createHash("sha256").update(input, "utf8").digest("hex");
+  }
+
+  /** Constant-time comparison of an expected hex digest against an untrusted value. */
+  static verifyChainHash(expected: string, actual: unknown): boolean {
+    if (typeof actual !== "string" || !HASH_HEX_REGEX.test(actual)) {
+      return false;
+    }
+    return timingSafeEqual(Buffer.from(expected, "hex"), Buffer.from(actual, "hex"));
   }
 
   static encrypt(plaintext: string, key: Buffer, aad?: Buffer): EncryptedBlob {

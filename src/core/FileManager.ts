@@ -18,6 +18,9 @@ import { StateReplayLockError, StateReplayValidationError } from "./errors.js";
 
 export type Durability = "fsync" | "flush" | "none";
 
+/** Current on-disk format version written to meta.json and new log lines. */
+export const CURRENT_SCHEMA_VERSION = 2;
+
 export interface FileManagerOptions {
   storagePath: string;
   /** Default: "events.jsonl". */
@@ -73,6 +76,7 @@ export class FileManager {
   private readonly logFileName: string;
   private readonly logPath: string;
   private readonly metaPath: string;
+  private readonly metaTmpPath: string;
   private readonly lockPath: string;
   private readonly compactPath: string;
   private readonly durability: Durability;
@@ -95,6 +99,7 @@ export class FileManager {
     this.logFileName = options.logFileName ?? "events.jsonl";
     this.logPath = join(this.storagePath, this.logFileName);
     this.metaPath = join(this.storagePath, "meta.json");
+    this.metaTmpPath = join(this.storagePath, "meta.json.tmp");
     this.lockPath = join(this.storagePath, `${this.logFileName}.lock`);
     this.compactPath = join(this.storagePath, `${this.logFileName}.compact.tmp`);
     this.durability = options.durability ?? "fsync";
@@ -216,9 +221,37 @@ export class FileManager {
     }
   }
 
-  /** Remove a leftover compaction temp file (crash before the rename). Call only while holding the lock. */
+  /** Remove leftover compaction temp files (crash before the rename). Call only while holding the lock. */
   async cleanupStaleCompaction(): Promise<void> {
     await rm(this.compactPath, { force: true });
+    await rm(this.metaTmpPath, { force: true });
+  }
+
+  /**
+   * Atomically update `schemaVersion` in meta.json while preserving `format`,
+   * `createdAt`, and `kdfSalt`. No-op if already at or above `version`.
+   */
+  async updateSchemaVersion(version: number): Promise<void> {
+    const meta = await this.getMeta();
+    if (meta.schemaVersion >= version) {
+      return;
+    }
+    const updated: StorageMeta = { ...meta, schemaVersion: version };
+    let fh: FileHandle | undefined;
+    try {
+      fh = await open(this.metaTmpPath, "w", this.fileMode);
+      await fh.writeFile(`${JSON.stringify(updated)}\n`);
+      await fh.sync();
+      await fh.close();
+      fh = undefined;
+      await this.chmodSafe(this.metaTmpPath, this.fileMode);
+      await rename(this.metaTmpPath, this.metaPath);
+      await this.fsyncDir();
+    } catch (err) {
+      await fh?.close().catch(() => {});
+      await rm(this.metaTmpPath, { force: true }).catch(() => {});
+      throw err;
+    }
   }
 
   /** Wait until every append issued so far has been written (to the OS, at least). */
@@ -228,8 +261,9 @@ export class FileManager {
 
   /**
    * Atomically replace the log with `lines` (each without a trailing newline), in order.
-   * Crash-safe: a temp file in the same directory is written and fsynced in full, then
-   * renamed over the log and the directory fsynced, a crash at any point leaves either
+   * Used by compaction to rewrite the log starting from its checkpoint line and re-chained
+   * entries. Crash-safe: a temp file in the same directory is written and fsynced in full,
+   * then renamed over the log and the directory fsynced, a crash at any point leaves either
    * the old log (plus a stale temp, removed at next init) or the new one, never a mix.
    * Callers must ensure no appends are issued concurrently.
    */
@@ -382,7 +416,7 @@ export class FileManager {
     }
     const meta: StorageMeta = {
       format: "statereplay",
-      schemaVersion: 1,
+      schemaVersion: CURRENT_SCHEMA_VERSION,
       createdAt: Date.now(),
       kdfSalt: randomBytes(16).toString("base64"),
     };

@@ -62,7 +62,11 @@ describe.each([false, true])("integration: compaction (encrypted=%s)", (encrypte
     expect(res.bytesAfter).toBeLessThan(res.bytesBefore);
     expect(sr.getStats()).toMatchObject({ eventCount: 4, idCount: 4, compactions: 1 });
     expect(sr.getStats().logSizeBytes).toBe(res.bytesAfter);
-    expect(await lines(dir)).toHaveLength(4);
+    // 1 checkpoint line + 4 state lines = 5 physical lines.
+    const compacted = (await lines(dir)).map((l) => JSON.parse(l) as Record<string, unknown>);
+    expect(compacted).toHaveLength(5);
+    expect(compacted[0]).toMatchObject({ v: 2, seq: 1, type: "checkpoint" });
+    expect(compacted.slice(1).map((l) => l.seq)).toEqual([2, 3, 4, 5]);
     await sr.close();
 
     const re = await createStateReplay<{ n: number }>(opts(dir));
@@ -116,7 +120,8 @@ describe.each([false, true])("integration: compaction (encrypted=%s)", (encrypte
   it("crash right after the rename leaves the complete compacted log", async () => {
     const dir = await tmp();
     await runChild(dir, "after-commit", encrypted ? SECRET : undefined);
-    expect(await lines(dir)).toHaveLength(2);
+    // 1 checkpoint line + 2 state lines = 3 physical lines.
+    expect(await lines(dir)).toHaveLength(3);
     const re = await createStateReplay(opts(dir));
     expect(re.getState("a")?.step).toBe("S4");
     expect(re.getState("b")?.step).toBe("S4");
@@ -141,7 +146,8 @@ describe("integration: compaction behaviours", () => {
     await vi.waitFor(() => expect(sr.getStats().compactions).toBe(1));
     expect(sr.getStats().eventCount).toBe(1);
     await sr.close();
-    expect(await lines(dir)).toHaveLength(1);
+    // 1 checkpoint line + 1 state line = 2 physical lines.
+    expect(await lines(dir)).toHaveLength(2);
   });
 
   it("autoCompact respects minBytes", async () => {
@@ -185,10 +191,10 @@ describe("integration: compaction behaviours", () => {
     const sr = await populate(dir, true);
     await sr.compact();
     await sr.close();
-    const [l1, l2] = (await lines(dir)).map((l) => JSON.parse(l));
+    const [checkpoint, l1, l2] = (await lines(dir)).map((l) => JSON.parse(l));
     await writeFile(
       logOf(dir),
-      `${JSON.stringify({ ...l1, id: "evil" })}\n${JSON.stringify(l2)}\n`,
+      `${JSON.stringify(checkpoint)}\n${JSON.stringify({ ...l1, id: "evil" })}\n${JSON.stringify(l2)}\n`,
     );
     await expect(
       createStateReplay({
@@ -226,7 +232,10 @@ describe("integration: compaction behaviours", () => {
     sr.on("replayWarning", (w) => warnings.push(w));
     await sr.compact();
     expect(warnings).toHaveLength(1);
-    expect(await readFile(logOf(dir), "utf8")).toBe(good);
+    const compacted = (await lines(dir)).map((l) => JSON.parse(l) as Record<string, unknown>);
+    expect(compacted).toHaveLength(2);
+    expect(compacted[0]).toMatchObject({ v: 2, seq: 1, type: "checkpoint" });
+    expect(compacted[1]).toMatchObject({ v: 2, seq: 2, id: "a" });
     await sr.close();
   });
 });

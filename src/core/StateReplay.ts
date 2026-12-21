@@ -10,8 +10,8 @@ import type {
   StateReplayStats,
   StateStatus,
 } from "../types/index.js";
-import { CryptoUtil, type EncryptedBlob } from "./CryptoUtil.js";
-import { FileManager } from "./FileManager.js";
+import { CryptoUtil, type EncryptedBlob, GENESIS_HASH } from "./CryptoUtil.js";
+import { CURRENT_SCHEMA_VERSION, FileManager } from "./FileManager.js";
 import {
   StateReplayClosedError,
   StateReplayConfigError,
@@ -20,7 +20,7 @@ import {
   StateReplayValidationError,
 } from "./errors.js";
 
-const CURRENT_SCHEMA_VERSION = 1 as const;
+const LEGACY_SCHEMA_VERSION = 1 as const;
 const MAX_ID_LENGTH = 256;
 const DEFAULT_HISTORY_LIMIT = 50;
 const INCOMPLETE_STATUSES: ReadonlySet<StateStatus> = new Set<StateStatus>([
@@ -35,15 +35,17 @@ const VALID_STATUSES: ReadonlySet<StateStatus> = new Set<StateStatus>([
   "COMPLETED",
 ]);
 
-interface LogEntryPlain<TData> {
+interface LogEntryPlainBody<TData> {
   v: typeof CURRENT_SCHEMA_VERSION;
+  seq: number;
   id: string;
   ts: number;
   payload: StatePayload<TData>;
 }
 
-interface LogEntryEncrypted {
+interface LogEntryEncryptedBody {
   v: typeof CURRENT_SCHEMA_VERSION;
+  seq: number;
   id: string;
   ts: number;
   enc: true;
@@ -53,7 +55,48 @@ interface LogEntryEncrypted {
   data: string;
 }
 
-type LogEntry<TData> = LogEntryPlain<TData> | LogEntryEncrypted;
+interface LogEntryCheckpointBody {
+  v: typeof CURRENT_SCHEMA_VERSION;
+  seq: number;
+  type: "checkpoint";
+  ts: number;
+}
+
+type LogEntryBody<TData> =
+  | LogEntryPlainBody<TData>
+  | LogEntryEncryptedBody
+  | LogEntryCheckpointBody;
+
+interface ChainState {
+  expectedSeq: number;
+  prevHash: string;
+  hasSeenChained: boolean;
+}
+
+interface StateSnapshot<TData> {
+  id: string;
+  ts: number;
+  payload: StatePayload<TData>;
+  encrypted?: EncryptedBlob;
+}
+
+type DecodedEntry<TData> =
+  | {
+      kind: "checkpoint";
+      seq: number;
+      hash: string;
+    }
+  | {
+      kind: "state";
+      version: typeof LEGACY_SCHEMA_VERSION | typeof CURRENT_SCHEMA_VERSION;
+      seq?: number;
+      hash?: string;
+      id: string;
+      ts: number;
+      payload: StatePayload<TData>;
+      /** Present for v2 encrypted entries so compaction can reuse ciphertext verbatim. */
+      encrypted?: EncryptedBlob;
+    };
 
 /** Frozen deep clone, the read/event boundary that keeps the live cache unreachable to callers. */
 function cloneFrozen<T>(value: T): Readonly<T> {
@@ -101,6 +144,9 @@ export class StateReplay<TData = Record<string, unknown>> extends EventEmitter {
   private readonly tolerantReplay: boolean;
   private readonly encryptEnabled: boolean;
   private encryptionKey?: Buffer;
+  private chainKey?: Buffer;
+  private lastSeq = 0;
+  private lastHash: string = GENESIS_HASH;
 
   private readonly cache = new Map<string, StatePayload<TData>>();
   private readonly history = new Map<string, Readonly<StatePayload<TData>>[]>();
@@ -170,12 +216,16 @@ export class StateReplay<TData = Record<string, unknown>> extends EventEmitter {
     await this.fileManager.acquireLock();
     try {
       await this.fileManager.cleanupStaleCompaction();
-      if (this.encryptEnabled && this.options.secretKey !== undefined) {
+      if (this.options.secretKey !== undefined) {
         const meta = await this.fileManager.getMeta();
-        this.encryptionKey = CryptoUtil.resolveKey(
+        const resolved = CryptoUtil.resolveKey(
           this.options.secretKey,
           Buffer.from(meta.kdfSalt, "base64"),
         );
+        this.chainKey = CryptoUtil.deriveChainKey(resolved);
+        if (this.encryptEnabled) {
+          this.encryptionKey = resolved;
+        }
       }
       const start = Date.now();
       await this.replay();
@@ -187,6 +237,10 @@ export class StateReplay<TData = Record<string, unknown>> extends EventEmitter {
       // leaves a live lockfile behind and no instance able to use it.
       this.cache.clear();
       this.history.clear();
+      this.lastSeq = 0;
+      this.lastHash = GENESIS_HASH;
+      this.encryptionKey = undefined;
+      this.chainKey = undefined;
       await this.fileManager.close().catch(() => {});
       throw err;
     }
@@ -210,7 +264,16 @@ export class StateReplay<TData = Record<string, unknown>> extends EventEmitter {
       throw new StateReplayClosedError("setState called after close()");
     }
     const stored: StatePayload<TData> = { ...payload, timestamp: payload.timestamp ?? Date.now() };
-    const line = JSON.stringify(this.buildEntry(id, stored));
+    const signed = this.signEntry(
+      id,
+      stored.timestamp ?? Date.now(),
+      stored,
+      this.lastSeq,
+      this.lastHash,
+    );
+    this.lastSeq = signed.nextSeq;
+    this.lastHash = signed.nextHash;
+    const line = signed.line;
     // Issue the append NOW (synchronously) so concurrent setState calls reach FileManager in the
     // same tick and share a single group-committed fsync, that is what makes `fsync` viable as the
     // default. The cache/stat/event apply is still serialized in call order via writeQueue, and
@@ -325,10 +388,11 @@ export class StateReplay<TData = Record<string, unknown>> extends EventEmitter {
   }
 
   /**
-   * Rewrite the log so it holds only the latest line per id (same on-disk format; encrypted
-   * lines are reused verbatim, so their AAD stays valid). Runs under the write gate, no
-   * `setState` append interleaves, and is crash-safe (see ADR 005). Concurrent calls share
-   * one run.
+   * Rewrite the log so it holds a checkpoint line followed by the latest line per id,
+   * re-chained from genesis. Existing v2 encrypted ciphertexts are reused verbatim so
+   * their AAD stays valid; legacy v1 encrypted entries are re-encrypted to v2. Runs under
+   * the write gate so no `setState` append interleaves, and is crash-safe (see ADR 004
+   * and ADR 005). Concurrent calls share one run.
    */
   async compact(): Promise<CompactionResult> {
     if (this.closed) {
@@ -392,22 +456,61 @@ export class StateReplay<TData = Record<string, unknown>> extends EventEmitter {
     });
   }
 
-  /** Stream the log keeping the last valid raw line per id, then atomically swap it in. */
+  /** Stream the log keeping the last valid entry per id, re-chain from a checkpoint line, and swap atomically. */
   private async runCompaction(): Promise<CompactionResult> {
     await this.fileManager.drainWrites();
     const bytesBefore = await this.fileManager.byteSize();
     const eventsBefore = this.stats.eventCount;
+    const scanState: ChainState = {
+      expectedSeq: 1,
+      prevHash: GENESIS_HASH,
+      hasSeenChained: false,
+    };
     // Map preserves first-seen order, so replay of the new log yields the same id order.
-    const latest = new Map<string, string>();
+    const latest = new Map<string, StateSnapshot<TData>>();
     for await (const { lineNumber, raw, truncated } of this.fileManager.replayLines()) {
       try {
-        latest.set(this.decodeLine(raw).id, raw);
+        const decoded = this.decodeAndVerifyLine(raw, scanState);
+        this.advanceChain(scanState, decoded);
+        if (decoded.kind === "state") {
+          latest.set(decoded.id, {
+            id: decoded.id,
+            ts: decoded.ts,
+            payload: decoded.payload,
+            encrypted: decoded.encrypted,
+          });
+        }
       } catch (err) {
         // Same rule as replay: tolerant skips (and the line is dropped), strict aborts compaction.
         this.handleCorruptLine(lineNumber, truncated, err);
       }
     }
-    await this.fileManager.replaceLog(latest.values());
+    const outLines: string[] = [];
+    let nextSeq = 0;
+    let nextHash = GENESIS_HASH;
+    if (latest.size > 0) {
+      const checkpoint = this.signCheckpoint(Date.now());
+      outLines.push(checkpoint.line);
+      nextSeq = checkpoint.nextSeq;
+      nextHash = checkpoint.nextHash;
+      for (const entry of latest.values()) {
+        const signed = this.signEntry(
+          entry.id,
+          entry.ts,
+          entry.payload,
+          nextSeq,
+          nextHash,
+          entry.encrypted,
+        );
+        outLines.push(signed.line);
+        nextSeq = signed.nextSeq;
+        nextHash = signed.nextHash;
+      }
+    }
+    await this.fileManager.replaceLog(outLines);
+    await this.fileManager.updateSchemaVersion(CURRENT_SCHEMA_VERSION);
+    this.lastSeq = nextSeq;
+    this.lastHash = nextHash;
     this.stats.eventCount = latest.size;
     this.stats.logSizeBytes = await this.fileManager.byteSize();
     this.stats.compactions += 1;
@@ -434,16 +537,52 @@ export class StateReplay<TData = Record<string, unknown>> extends EventEmitter {
     }
   }
 
-  private buildEntry(id: string, payload: StatePayload<TData>): LogEntry<TData> {
-    const ts = payload.timestamp ?? Date.now();
+  private signBody(
+    body: LogEntryBody<TData>,
+    prevHash: string,
+  ): {
+    line: string;
+    nextSeq: number;
+    nextHash: string;
+  } {
+    const hash = CryptoUtil.chainHash(prevHash, body.seq, JSON.stringify(body), this.chainKey);
+    return {
+      line: JSON.stringify({ ...body, hash }),
+      nextSeq: body.seq,
+      nextHash: hash,
+    };
+  }
+
+  private signCheckpoint(ts: number): { line: string; nextSeq: number; nextHash: string } {
+    const body: LogEntryCheckpointBody = {
+      v: CURRENT_SCHEMA_VERSION,
+      seq: 1,
+      type: "checkpoint",
+      ts,
+    };
+    return this.signBody(body, GENESIS_HASH);
+  }
+
+  private signEntry(
+    id: string,
+    ts: number,
+    payload: StatePayload<TData>,
+    prevSeq: number,
+    prevHash: string,
+    reusedEncrypted?: EncryptedBlob,
+  ): { line: string; nextSeq: number; nextHash: string } {
+    const seq = prevSeq + 1;
     if (this.encryptEnabled && this.encryptionKey !== undefined) {
-      const blob = CryptoUtil.encrypt(
-        JSON.stringify(payload),
-        this.encryptionKey,
-        CryptoUtil.aad(CURRENT_SCHEMA_VERSION, id, ts),
-      );
-      return {
+      const blob =
+        reusedEncrypted ??
+        CryptoUtil.encrypt(
+          JSON.stringify(payload),
+          this.encryptionKey,
+          CryptoUtil.aad(CURRENT_SCHEMA_VERSION, id, ts),
+        );
+      const body: LogEntryEncryptedBody = {
         v: CURRENT_SCHEMA_VERSION,
+        seq,
         id,
         ts,
         enc: true,
@@ -452,29 +591,82 @@ export class StateReplay<TData = Record<string, unknown>> extends EventEmitter {
         tag: blob.tag,
         data: blob.data,
       };
+      return this.signBody(body, prevHash);
     }
-    return { v: CURRENT_SCHEMA_VERSION, id, ts, payload };
+    const body: LogEntryPlainBody<TData> = { v: CURRENT_SCHEMA_VERSION, seq, id, ts, payload };
+    return this.signBody(body, prevHash);
+  }
+
+  private advanceChain(state: ChainState, decoded: DecodedEntry<TData>): void {
+    if (decoded.kind === "checkpoint") {
+      state.hasSeenChained = true;
+      state.expectedSeq = decoded.seq + 1;
+      state.prevHash = decoded.hash;
+      return;
+    }
+    if (
+      decoded.version === CURRENT_SCHEMA_VERSION &&
+      decoded.seq !== undefined &&
+      decoded.hash !== undefined
+    ) {
+      state.hasSeenChained = true;
+      state.expectedSeq = decoded.seq + 1;
+      state.prevHash = decoded.hash;
+    }
   }
 
   private async replay(): Promise<void> {
+    const chainState: ChainState = {
+      expectedSeq: 1,
+      prevHash: GENESIS_HASH,
+      hasSeenChained: false,
+    };
     for await (const { lineNumber, raw, truncated } of this.fileManager.replayLines()) {
       try {
-        const { id, payload } = this.decodeLine(raw);
-        const frozen = cloneFrozen(payload);
-        this.cache.set(id, frozen);
-        this.recordHistory(id, frozen);
-        this.stats.eventCount += 1;
+        const decoded = this.decodeAndVerifyLine(raw, chainState);
+        this.advanceChain(chainState, decoded);
+        if (decoded.kind === "state") {
+          const frozen = cloneFrozen(decoded.payload);
+          this.cache.set(decoded.id, frozen);
+          this.recordHistory(decoded.id, frozen);
+          this.stats.eventCount += 1;
+        }
       } catch (err) {
         this.handleCorruptLine(lineNumber, truncated, err);
       }
     }
+    this.lastSeq = chainState.expectedSeq - 1;
+    this.lastHash = chainState.prevHash;
   }
 
-  private decodeLine(raw: string): { id: string; payload: StatePayload<TData> } {
+  private decodeAndVerifyLine(raw: string, state: ChainState): DecodedEntry<TData> {
     const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (parsed.v === LEGACY_SCHEMA_VERSION) {
+      if (state.hasSeenChained) {
+        throw new StateReplayValidationError(
+          "Encountered an unchained v1 line after chained v2 entries",
+        );
+      }
+      return this.decodeLegacyLine(parsed);
+    }
     if (parsed.v !== CURRENT_SCHEMA_VERSION) {
       // Unknown/newer schema version (file written by a newer StateReplay) -> corrupt-line rule.
       throw new StateReplayValidationError(`Unsupported log schema version: ${String(parsed.v)}`);
+    }
+    if (typeof parsed.seq !== "number" || !Number.isSafeInteger(parsed.seq) || parsed.seq < 1) {
+      throw new StateReplayValidationError("Log entry is missing a valid positive integer seq");
+    }
+    if (parsed.type === "checkpoint") {
+      if (typeof parsed.ts !== "number") {
+        throw new StateReplayValidationError("Checkpoint entry is missing a numeric ts");
+      }
+      if (state.expectedSeq !== 1 || state.prevHash !== GENESIS_HASH) {
+        throw new StateReplayValidationError(
+          "Checkpoint line must start the integrity chain at seq 1",
+        );
+      }
+      const hash = this.verifyChainLink(parsed, state);
+      return { kind: "checkpoint", seq: parsed.seq, hash };
     }
     if (typeof parsed.id !== "string") {
       throw new StateReplayValidationError("Log entry is missing a string id");
@@ -482,15 +674,73 @@ export class StateReplay<TData = Record<string, unknown>> extends EventEmitter {
     if (typeof parsed.ts !== "number") {
       throw new StateReplayValidationError("Log entry is missing a numeric ts");
     }
-    const decoded = this.decodePayload(parsed);
+    const decoded = this.decodePayload(parsed, CURRENT_SCHEMA_VERSION);
     // Replay must hold the same bar as setState: a log entry that could never
     // have been written through the public API is corrupt, not merely unusual.
     this.validateId(decoded.id);
     this.validatePayload(decoded.payload);
-    return decoded;
+    // Verify chain after payload decode so decryption/AAD/downgrade errors keep
+    // surfacing as StateReplayDecryptError while gaps/duplicates/reorders/edits
+    // surface as StateReplayValidationError.
+    const hash = this.verifyChainLink(parsed, state);
+    return {
+      kind: "state",
+      version: CURRENT_SCHEMA_VERSION,
+      seq: parsed.seq,
+      hash,
+      id: decoded.id,
+      ts: parsed.ts,
+      payload: decoded.payload,
+      encrypted:
+        parsed.enc === true
+          ? { iv: String(parsed.iv), tag: String(parsed.tag), data: String(parsed.data) }
+          : undefined,
+    };
   }
 
-  private decodePayload(parsed: Record<string, unknown>): {
+  private decodeLegacyLine(parsed: Record<string, unknown>): DecodedEntry<TData> {
+    if (typeof parsed.id !== "string") {
+      throw new StateReplayValidationError("Log entry is missing a string id");
+    }
+    if (typeof parsed.ts !== "number") {
+      throw new StateReplayValidationError("Log entry is missing a numeric ts");
+    }
+    const decoded = this.decodePayload(parsed, LEGACY_SCHEMA_VERSION);
+    this.validateId(decoded.id);
+    this.validatePayload(decoded.payload);
+    return {
+      kind: "state",
+      version: LEGACY_SCHEMA_VERSION,
+      id: decoded.id,
+      ts: parsed.ts,
+      payload: decoded.payload,
+    };
+  }
+
+  private verifyChainLink(parsed: Record<string, unknown>, state: ChainState): string {
+    const seq = parsed.seq as number;
+    if (seq > state.expectedSeq) {
+      throw new StateReplayValidationError(
+        `Integrity chain gap: expected seq ${state.expectedSeq}, got ${seq}`,
+      );
+    }
+    if (seq < state.expectedSeq) {
+      throw new StateReplayValidationError(
+        `Integrity chain duplicate or out-of-order seq: expected seq ${state.expectedSeq}, got ${seq}`,
+      );
+    }
+    const { hash, ...body } = parsed;
+    const expected = CryptoUtil.chainHash(state.prevHash, seq, JSON.stringify(body), this.chainKey);
+    if (!CryptoUtil.verifyChainHash(expected, hash)) {
+      throw new StateReplayValidationError(`Integrity chain hash mismatch at seq ${seq}`);
+    }
+    return hash as string;
+  }
+
+  private decodePayload(
+    parsed: Record<string, unknown>,
+    version: number,
+  ): {
     id: string;
     payload: StatePayload<TData>;
   } {
@@ -510,7 +760,7 @@ export class StateReplay<TData = Record<string, unknown>> extends EventEmitter {
       const plaintext = CryptoUtil.decrypt(
         blob,
         this.encryptionKey,
-        CryptoUtil.aad(CURRENT_SCHEMA_VERSION, id, ts),
+        CryptoUtil.aad(version, id, ts),
       );
       return { id, payload: JSON.parse(plaintext) as StatePayload<TData> };
     }
