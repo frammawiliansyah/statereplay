@@ -172,4 +172,164 @@ describe("integration: express middleware", { timeout: 30_000 }, () => {
     await close();
     await replay.close();
   });
+
+  describe("authorize option", () => {
+    it("denies every endpoint with a generic 403 when it returns false", async () => {
+      const replay = await createStateReplay({
+        storagePath: await tmp(),
+        lock: false,
+        durability: "none",
+      });
+      await replay.setState("job-1", {
+        step: "INIT",
+        status: "PROCESSING",
+        data: { apiKey: "s3cr3t-value" },
+      });
+
+      const app = express();
+      app.use(createStateReplayMiddleware(replay, { authorize: () => false }));
+      const { port, close } = await startServer(app);
+      const base = `http://127.0.0.1:${port}/_statereplay`;
+
+      for (const path of ["/health", "/states", "/states/job-1", "/dashboard"]) {
+        const res = await fetch(`${base}${path}`);
+        expect(res.status).toBe(403);
+        expect(res.headers.get("cache-control")).toBe("no-store");
+        expect(res.headers.get("x-content-type-options")).toBe("nosniff");
+        const body = await res.text();
+        // Generic body only: no state, no ids, no stack.
+        expect(body).toBe('{"error":"forbidden"}');
+        expect(body).not.toContain("s3cr3t-value");
+        expect(body).not.toContain("job-1");
+        expect(body).not.toContain("at ");
+      }
+
+      await close();
+      await replay.close();
+    });
+
+    it("receives the request, allows on true, and stays out of the way otherwise", async () => {
+      const replay = await createStateReplay({
+        storagePath: await tmp(),
+        lock: false,
+        durability: "none",
+      });
+      await replay.setState("job-1", { step: "INIT", status: "SUCCESS" });
+
+      let calls = 0;
+      let seenPath: string | undefined;
+      const app = express();
+      app.use(
+        createStateReplayMiddleware(replay, {
+          authorize: (req) => {
+            calls++;
+            seenPath = req.path;
+            return req.get("x-dashboard-key") === "open-sesame";
+          },
+        }),
+      );
+      const { port, close } = await startServer(app);
+      const base = `http://127.0.0.1:${port}/_statereplay`;
+
+      const denied = await fetch(`${base}/states/job-1`);
+      expect(denied.status).toBe(403);
+
+      const allowed = await fetch(`${base}/states/job-1`, {
+        headers: { "x-dashboard-key": "open-sesame" },
+      });
+      expect(allowed.status).toBe(200);
+      expect((await allowed.json()).state.step).toBe("INIT");
+      expect(seenPath).toBe("/_statereplay/states/job-1");
+
+      // Requests the middleware does not own never reach the authorizer.
+      const callsSoFar = calls;
+      const elsewhere = await fetch(`http://127.0.0.1:${port}/elsewhere`);
+      expect(elsewhere.status).toBe(404);
+      const post = await fetch(`${base}/health`, { method: "POST" });
+      expect(post.status).toBe(404);
+      expect(calls).toBe(callsSoFar);
+
+      await close();
+      await replay.close();
+    });
+
+    it("fails closed when authorize throws synchronously", async () => {
+      const replay = await createStateReplay({
+        storagePath: await tmp(),
+        lock: false,
+        durability: "none",
+      });
+      const app = express();
+      app.use(
+        createStateReplayMiddleware(replay, {
+          authorize: () => {
+            throw new Error("token lookup failed for /home/framma/.ssh/id_rsa");
+          },
+        }),
+      );
+      const { port, close } = await startServer(app);
+
+      const res = await fetch(`http://127.0.0.1:${port}/_statereplay/health`);
+      expect(res.status).toBe(403);
+      const body = await res.text();
+      expect(body).toBe('{"error":"forbidden"}');
+      expect(body).not.toContain("token lookup failed");
+      expect(body).not.toContain("/home/");
+      expect(body).not.toContain("at ");
+
+      await close();
+      await replay.close();
+    });
+
+    it("awaits async decisions: true serves, false and rejection deny with 403", async () => {
+      const replay = await createStateReplay({
+        storagePath: await tmp(),
+        lock: false,
+        durability: "none",
+      });
+      await replay.setState("job-1", { step: "INIT", status: "SUCCESS" });
+
+      const okApp = express();
+      okApp.use(
+        createStateReplayMiddleware(replay, {
+          authorize: async () => {
+            await new Promise((r) => setTimeout(r, 5));
+            return true;
+          },
+        }),
+      );
+      const falseApp = express();
+      falseApp.use(createStateReplayMiddleware(replay, { authorize: async () => false }));
+      const rejectApp = express();
+      rejectApp.use(
+        createStateReplayMiddleware(replay, {
+          authorize: async () => {
+            throw new Error("session store unreachable");
+          },
+        }),
+      );
+      const servers = [
+        await startServer(okApp),
+        await startServer(falseApp),
+        await startServer(rejectApp),
+      ];
+
+      const [okRes, falseRes, rejectRes] = await Promise.all(
+        servers.map(({ port }) => fetch(`http://127.0.0.1:${port}/_statereplay/dashboard`)),
+      );
+      expect(okRes.status).toBe(200);
+      expect(await okRes.text()).toContain("StateReplay");
+
+      expect(falseRes.status).toBe(403);
+      expect(await falseRes.text()).toBe('{"error":"forbidden"}');
+
+      expect(rejectRes.status).toBe(403);
+      const body = await rejectRes.text();
+      expect(body).toBe('{"error":"forbidden"}');
+      expect(body).not.toContain("session store unreachable");
+
+      await Promise.all(servers.map((s) => s.close()));
+      await replay.close();
+    });
+  });
 });

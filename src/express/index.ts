@@ -8,16 +8,30 @@ import type { StateReplay } from "../index.js";
  * (erased at build), so this module adds no runtime dependency. The middleware
  * reads the live cache exclusively through the public API.
  *
- * ⚠️ Development/staging only, or place it behind authentication: the endpoints
- * expose your workflow state. They never expose the `secretKey`, the raw log
- * file, or the lock file.
+ * ⚠️ Development/staging only, or guard it with the `authorize` option (or your
+ * own authentication): the endpoints expose your workflow state. They never
+ * expose the `secretKey`, the raw log file, or the lock file.
  */
+
+/**
+ * Access gate for {@link StateReplayMiddlewareOptions.authorize}. Return `true`
+ * to allow the request; anything else denies it. May be async.
+ */
+export type StateReplayAuthorizer = (req: Request) => boolean | Promise<boolean>;
 
 export interface StateReplayMiddlewareOptions {
   /** Mount prefix for the endpoints. Default: "/_statereplay". */
   basePath?: string;
   /** Serve the inlined dashboard at `{basePath}/dashboard`. Default: true. */
   enableDashboard?: boolean;
+  /**
+   * Called with the request before any endpoint under `basePath` runs. A
+   * truthy result allows it; `false`, a thrown error, or a rejected promise
+   * fails closed with a generic `403 { error: "forbidden" }` — no state, no
+   * error details, no stack. Requests outside `basePath` never reach it.
+   * Default: no gate (every matched request is allowed).
+   */
+  authorize?: StateReplayAuthorizer;
 }
 
 /** Cap on `/states` so a large log cannot be serialized into one response. */
@@ -32,6 +46,11 @@ function parseLimit(raw: unknown, fallback: number): number {
   return Number.isFinite(n) && n > 0 ? Math.min(n, 5000) : fallback;
 }
 
+/** Generic `authorize` denial: fixed body, never derived from the failure. */
+function denyAccess(res: Response): void {
+  res.status(403).json({ error: "forbidden" });
+}
+
 /**
  * Build an Express middleware exposing read-only StateReplay endpoints:
  *
@@ -39,6 +58,9 @@ function parseLimit(raw: unknown, fallback: number): number {
  * - `GET {basePath}/states`      → `{ states: Record<id, StatePayload> }`
  * - `GET {basePath}/states/:id`  → `{ id, state }` or 404
  * - `GET {basePath}/dashboard`   → inlined HTML (when `enableDashboard`)
+ *
+ * When `options.authorize` is set, it gates all four endpoints: a falsy result,
+ * a throw, or a rejected promise answers 403 without running any of them.
  */
 export function createStateReplayMiddleware<TData = Record<string, unknown>>(
   replay: StateReplay<TData>,
@@ -46,24 +68,9 @@ export function createStateReplayMiddleware<TData = Record<string, unknown>>(
 ): RequestHandler {
   const basePath = normalizeBasePath(options.basePath ?? "/_statereplay");
   const enableDashboard = options.enableDashboard ?? true;
+  const authorize = options.authorize;
 
-  return (req: Request, res: Response, next: NextFunction): void => {
-    if (req.method !== "GET" || !req.path.startsWith(basePath)) {
-      next();
-      return;
-    }
-    const sub = req.path.slice(basePath.length) || "/";
-    // Guard against a prefix match on a longer sibling route (e.g. basePath
-    // "/_statereplay" must not capture "/_statereplay_admin").
-    if (sub !== "/" && !sub.startsWith("/")) {
-      next();
-      return;
-    }
-
-    // These responses carry live workflow state: never store them.
-    res.setHeader("Cache-Control", "no-store");
-    res.setHeader("X-Content-Type-Options", "nosniff");
-
+  const route = (req: Request, res: Response, next: NextFunction, sub: string): void => {
     if (sub === "/health") {
       res.json({ ...replay.getStats(), ok: true, ready: replay.ready });
       return;
@@ -111,6 +118,60 @@ export function createStateReplayMiddleware<TData = Record<string, unknown>>(
       return;
     }
     next();
+  };
+
+  return (req: Request, res: Response, next: NextFunction): void => {
+    if (req.method !== "GET" || !req.path.startsWith(basePath)) {
+      next();
+      return;
+    }
+    const sub = req.path.slice(basePath.length) || "/";
+    // Guard against a prefix match on a longer sibling route (e.g. basePath
+    // "/_statereplay" must not capture "/_statereplay_admin").
+    if (sub !== "/" && !sub.startsWith("/")) {
+      next();
+      return;
+    }
+
+    // These responses carry live workflow state: never store them.
+    res.setHeader("Cache-Control", "no-store");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+
+    if (!authorize) {
+      route(req, res, next, sub);
+      return;
+    }
+
+    // `authorize` gates every endpoint under basePath and fails closed: false,
+    // a throw, or a rejection all answer with the same fixed 403 — the
+    // authorizer's own error (message or stack) never reaches the client.
+    let decision: boolean | Promise<boolean>;
+    try {
+      decision = authorize(req);
+    } catch {
+      denyAccess(res);
+      return;
+    }
+    if (typeof decision === "object" && decision !== null) {
+      decision.then(
+        (allowed) => {
+          try {
+            if (allowed) route(req, res, next, sub);
+            else denyAccess(res);
+          } catch (err) {
+            // route() threw after an await, where Express no longer catches it.
+            next(err);
+          }
+        },
+        () => denyAccess(res),
+      );
+      return;
+    }
+    if (decision) {
+      route(req, res, next, sub);
+    } else {
+      denyAccess(res);
+    }
   };
 }
 
