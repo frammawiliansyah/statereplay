@@ -20,7 +20,7 @@ jobs:
       - run: npm ci
       # Opens a "Version Packages" PR when changesets are pending; when that PR
       # is merged and no changesets remain, publishes to npm and pushes the tag.
-      - uses: changesets/action@v1
+      - uses: changesets/action@v2
         with:
           version: npm run version-packages
           publish: npm run release
