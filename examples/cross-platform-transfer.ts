@@ -1,9 +1,9 @@
 /**
- * StateReplay — cross-platform transfer (CEX → Network → DEX), abbreviated.
+ * StateReplay, cross-platform transfer (CEX -> Network -> DEX), abbreviated.
  *
  * Run it twice to see crash-resume:  npx tsx examples/cross-platform-transfer.ts
  *
- * The side-effect functions are mocked — there are no real exchange/chain calls.
+ * The side-effect functions are mocked, there are no real exchange/chain calls.
  * Each step persists PROCESSING before its side-effect and SUCCESS/FAILED after,
  * so a crash resumes at the correct step instead of re-withdrawing funds.
  * Encryption is on, so the on-disk log is ciphertext.
@@ -53,7 +53,7 @@ async function runTransfer(
 
   let state = replay.getState(transferId);
   if (state?.step === "COMPLETED_ALL") {
-    console.log(`${transferId} already completed on a previous run — nothing to do.`);
+    console.log(`${transferId} already completed on a previous run, nothing to do.`);
     return;
   }
   if (state) {
@@ -86,7 +86,7 @@ async function runTransfer(
 
   state = requireState();
 
-  // Step 2: Network confirmation — a safe resume point. `data` fields are optional,
+  // Step 2: Network confirmation, a safe resume point. `data` fields are optional,
   // so narrow with a guard (no non-null assertions needed).
   if (state.step === "CEX_WITHDRAWAL" && state.status === "SUCCESS") {
     const txHash = state.data?.txHash;
@@ -113,7 +113,7 @@ async function main(): Promise<void> {
     storagePath: "./.transfer_logs",
     encrypt: true,
     secretKey: process.env.STATEREPLAY_SECRET ?? "demo-secret-not-for-production",
-    // durability: "fsync" and lock: true are the defaults — exactly what a financial flow needs.
+    // durability: "fsync" and lock: true are the defaults, exactly what a financial flow needs.
   });
 
   await runTransfer(replay, "transfer-001", 250, "0xDEADBEEFdestination");

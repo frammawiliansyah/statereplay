@@ -27,7 +27,7 @@ Thumbs.db
 .vscode/
 .cursor/
 
-# AI / agent tooling (local session state — never commit)
+# Local tool state (never commit)
 .aider*
 .claude/
 .headroom/

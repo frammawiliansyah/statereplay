@@ -1,6 +1,7 @@
-import { appendFile } from "node:fs/promises";
+import { appendFile, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { CryptoUtil } from "../../src/core/CryptoUtil.js";
 import { StateReplay, createStateReplay } from "../../src/core/StateReplay.js";
 import { createTempStorage, removeTempStorage } from "../helpers/tempDir.js";
 
@@ -17,7 +18,7 @@ afterEach(async () => {
 describe("integration: restart replay", () => {
   it("instance A writes a multi-step workflow, closes; instance B resumes to the same state", async () => {
     const dir = await tmp();
-    // Default options: fsync durability + advisory lock — the real production path.
+    // Default options: fsync durability + advisory lock, the real production path.
     const a = await createStateReplay({ storagePath: dir });
     await a.setState("transfer-001", { step: "INIT", status: "PENDING" });
     await a.setState("transfer-001", { step: "CEX_WITHDRAWAL", status: "PROCESSING" });
@@ -44,16 +45,16 @@ describe("integration: restart replay", () => {
     const a = await createStateReplay({ storagePath: dir, lock: false });
     await a.setState("job-1", { step: "INIT", status: "PENDING" });
     await a.close();
-    // An interior unknown-version (v2) line, followed by a later valid v1 line.
+    // An interior unknown-version (v99) line, followed by a later valid chained v2 line.
     const log = join(dir, "events.jsonl");
+    const first = JSON.parse((await readFile(log, "utf8")).trim()) as { hash: string };
     await appendFile(
       log,
-      '{"v":2,"id":"future","ts":1,"payload":{"step":"X","status":"PENDING"}}\n',
+      '{"v":99,"id":"future","ts":1,"payload":{"step":"X","status":"PENDING"}}\n',
     );
-    await appendFile(
-      log,
-      '{"v":1,"id":"job-2","ts":2,"payload":{"step":"Y","status":"PENDING"}}\n',
-    );
+    const body = { v: 2, seq: 2, id: "job-2", ts: 2, payload: { step: "Y", status: "PENDING" } };
+    const hash = CryptoUtil.chainHash(first.hash, 2, JSON.stringify(body));
+    await appendFile(log, `${JSON.stringify({ ...body, hash })}\n`);
 
     const sr = new StateReplay({ storagePath: dir, lock: false });
     const warnings: Array<{ fatal: boolean }> = [];

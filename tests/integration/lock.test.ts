@@ -51,7 +51,7 @@ describe("integration: advisory lock", () => {
     await seed.close();
     await writeFile(join(dir, "events.jsonl"), "{not json at all}\n");
 
-    // Strict replay fails — but must not strand the lockfile.
+    // Strict replay fails, but must not strand the lockfile.
     await expect(
       createStateReplay({ storagePath: dir, tolerantReplay: false }),
     ).rejects.toThrowError();

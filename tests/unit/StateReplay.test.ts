@@ -163,3 +163,124 @@ describe("StateReplay", () => {
     ).rejects.toBeInstanceOf(StateReplayConfigError);
   });
 });
+
+describe("runStep", () => {
+  it("runs fn, records PROCESSING then SUCCESS with data", async () => {
+    const sr = await openReplay(await tmp());
+    const res = await sr.runStep("j", "WITHDRAW", async () => ({ txHash: "0x1" }), {
+      meta: { attempt: 1 },
+    });
+    expect(res.txHash).toBe("0x1");
+    const s = sr.getState("j");
+    expect(s?.status).toBe("SUCCESS");
+    expect(s?.data?.txHash).toBe("0x1");
+    expect(s?.meta).toEqual({ attempt: 1 });
+    expect(sr.getHistory("j").map((p) => p.status)).toEqual(["PROCESSING", "SUCCESS"]);
+    await sr.close();
+  });
+
+  it("skips fn when the step is already SUCCESS or COMPLETED", async () => {
+    const sr = await openReplay(await tmp());
+    await sr.runStep("a", "S", () => ({ txHash: "x" }));
+    await sr.setState("b", { step: "S", status: "COMPLETED", data: { txHash: "y" } });
+    let calls = 0;
+    const fn = () => {
+      calls += 1;
+      return { txHash: "z" };
+    };
+    expect((await sr.runStep("a", "S", fn)).txHash).toBe("x");
+    expect((await sr.runStep("b", "S", fn)).txHash).toBe("y");
+    expect(calls).toBe(0);
+    await sr.close();
+  });
+
+  it("records FAILED with the error message and rethrows; a retry re-runs", async () => {
+    const sr = await openReplay(await tmp());
+    await expect(
+      sr.runStep("j", "S", () => {
+        throw new Error("boom");
+      }),
+    ).rejects.toThrow("boom");
+    expect(sr.getState("j")?.status).toBe("FAILED");
+    expect(sr.getState("j")?.error).toBe("boom");
+    expect((await sr.runStep("j", "S", () => ({ txHash: "ok" }))).txHash).toBe("ok");
+    await sr.close();
+  });
+
+  it("re-runs when the same id is at a different step", async () => {
+    const sr = await openReplay(await tmp());
+    await sr.runStep("j", "ONE", () => ({ amount: 1 }));
+    let calls = 0;
+    await sr.runStep("j", "TWO", () => {
+      calls += 1;
+      return { amount: 2 };
+    });
+    expect(calls).toBe(1);
+    expect(sr.getState("j")?.step).toBe("TWO");
+    await sr.close();
+  });
+});
+
+describe("listByStatus / getIncomplete", () => {
+  it("filters by latest status and returns clones", async () => {
+    const sr = await openReplay(await tmp());
+    await sr.setState("a", { step: "S", status: "PROCESSING", data: { amount: 1 } });
+    await sr.setState("b", { step: "S", status: "PENDING" });
+    await sr.setState("c", { step: "S", status: "SUCCESS" });
+    await sr.setState("a2", { step: "S", status: "PROCESSING" });
+    await sr.setState("a2", { step: "S", status: "FAILED", error: "x" });
+
+    expect(sr.listByStatus("FAILED").map((e) => e.id)).toEqual(["a2"]);
+    expect(
+      sr
+        .getIncomplete()
+        .map((e) => e.id)
+        .sort(),
+    ).toEqual(["a", "b"]);
+    const entry = sr.listByStatus("PROCESSING")[0];
+    expect(entry?.payload.data?.amount).toBe(1);
+    expect(Object.isFrozen(entry?.payload)).toBe(true);
+    await sr.close();
+  });
+});
+
+describe("getHistory", () => {
+  it("records transitions in order, bounded by historyLimit", async () => {
+    const sr = await createStateReplay<JobData>({
+      storagePath: await tmp(),
+      lock: false,
+      historyLimit: 2,
+    });
+    await sr.setState("j", { step: "A", status: "PENDING" });
+    await sr.setState("j", { step: "A", status: "PROCESSING" });
+    await sr.setState("j", { step: "A", status: "SUCCESS" });
+    expect(sr.getHistory("j").map((p) => p.status)).toEqual(["PROCESSING", "SUCCESS"]);
+    expect(sr.getHistory("nope")).toEqual([]);
+    await sr.close();
+  });
+
+  it("is rebuilt on replay (and respects the limit)", async () => {
+    const dir = await tmp();
+    const a = await openReplay(dir);
+    for (const status of ["PENDING", "PROCESSING", "SUCCESS"] as const) {
+      await a.setState("j", { step: "A", status });
+    }
+    await a.close();
+    const b = await openReplay(dir);
+    expect(b.getHistory("j").map((p) => p.status)).toEqual(["PENDING", "PROCESSING", "SUCCESS"]);
+    await b.close();
+    const c = await createStateReplay<JobData>({ storagePath: dir, lock: false, historyLimit: 1 });
+    expect(c.getHistory("j").map((p) => p.status)).toEqual(["SUCCESS"]);
+    await c.close();
+  });
+
+  it("rejects an invalid historyLimit and disables history at 0", async () => {
+    await expect(
+      createStateReplay({ storagePath: await tmp(), lock: false, historyLimit: -1 }),
+    ).rejects.toThrow(StateReplayConfigError);
+    const sr = await createStateReplay({ storagePath: await tmp(), lock: false, historyLimit: 0 });
+    await sr.setState("j", { step: "A", status: "PENDING" });
+    expect(sr.getHistory("j")).toEqual([]);
+    await sr.close();
+  });
+});

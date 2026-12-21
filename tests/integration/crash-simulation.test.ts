@@ -1,8 +1,9 @@
 import { spawn } from "node:child_process";
-import { appendFile } from "node:fs/promises";
+import { appendFile, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
+import { CryptoUtil } from "../../src/core/CryptoUtil.js";
 import { StateReplay, createStateReplay } from "../../src/core/StateReplay.js";
 import { StateReplayValidationError } from "../../src/core/errors.js";
 import { createTempStorage, removeTempStorage } from "../helpers/tempDir.js";
@@ -52,7 +53,7 @@ describe("integration: crash simulation", () => {
     const a = await createStateReplay({ storagePath: dir, lock: false });
     await a.setState("job-1", { step: "INIT", status: "PROCESSING" });
     await a.close();
-    // A partial line with NO terminating newline — exactly what a crash mid-append leaves.
+    // A partial line with NO terminating newline, exactly what a crash mid-append leaves.
     await appendFile(join(dir, "events.jsonl"), '{"v":1,"id":"job-2","ts":1,"payl');
 
     const sr = new StateReplay({ storagePath: dir, lock: false });
@@ -70,13 +71,13 @@ describe("integration: crash simulation", () => {
     const a = await createStateReplay({ storagePath: dir, lock: false });
     await a.setState("job-1", { step: "INIT", status: "PROCESSING" });
     await a.close();
-    // A corrupt INTERIOR line (followed by a valid line, so it is not the truncated tail).
+    // A corrupt INTERIOR line (followed by a valid chained line, so it is not the truncated tail).
     const log = join(dir, "events.jsonl");
+    const first = JSON.parse((await readFile(log, "utf8")).trim()) as { hash: string };
+    const body = { v: 2, seq: 2, id: "job-3", ts: 2, payload: { step: "Y", status: "PENDING" } };
+    const hash = CryptoUtil.chainHash(first.hash, 2, JSON.stringify(body));
     await appendFile(log, "this is not valid json\n");
-    await appendFile(
-      log,
-      '{"v":1,"id":"job-3","ts":2,"payload":{"step":"Y","status":"PENDING"}}\n',
-    );
+    await appendFile(log, `${JSON.stringify({ ...body, hash })}\n`);
 
     const strict = new StateReplay({ storagePath: dir, lock: false, tolerantReplay: false });
     await expect(strict.init()).rejects.toBeInstanceOf(StateReplayValidationError);
@@ -88,11 +89,11 @@ describe("integration: crash simulation", () => {
     await a.setState("job-1", { step: "INIT", status: "PROCESSING" });
     await a.close();
     const log = join(dir, "events.jsonl");
+    const first = JSON.parse((await readFile(log, "utf8")).trim()) as { hash: string };
+    const body = { v: 2, seq: 2, id: "job-3", ts: 2, payload: { step: "Y", status: "PENDING" } };
+    const hash = CryptoUtil.chainHash(first.hash, 2, JSON.stringify(body));
     await appendFile(log, "garbage interior line\n");
-    await appendFile(
-      log,
-      '{"v":1,"id":"job-3","ts":2,"payload":{"step":"Y","status":"PENDING"}}\n',
-    );
+    await appendFile(log, `${JSON.stringify({ ...body, hash })}\n`);
 
     const sr = new StateReplay({ storagePath: dir, lock: false });
     const warnings: Array<{ fatal: boolean }> = [];

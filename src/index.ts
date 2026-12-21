@@ -1,5 +1,5 @@
 /**
- * StateReplay — public API.
+ * StateReplay, public API.
  *
  * Persist workflow state to a durable, append-only JSONL log and replay it on
  * restart so a crashed multi-step process resumes without re-running dangerous
@@ -26,7 +26,11 @@ export {
   StateReplayValidationError,
 } from "./core/errors.js";
 export type {
+  RunStepOptions,
+  AutoCompactOptions,
+  CompactionResult,
   StateChangeEvent,
+  StateEntry,
   StatePayload,
   StateReplayEventMap,
   StateReplayOptions,

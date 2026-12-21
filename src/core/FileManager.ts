@@ -1,12 +1,28 @@
 import { randomBytes } from "node:crypto";
 import { createReadStream, readFileSync, unlinkSync } from "node:fs";
-import { type FileHandle, access, chmod, mkdir, open, readFile, rm, stat } from "node:fs/promises";
+import {
+  type FileHandle,
+  access,
+  chmod,
+  mkdir,
+  open,
+  readFile,
+  rename,
+  rm,
+  stat,
+} from "node:fs/promises";
 import { hostname } from "node:os";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
+import type { ReplayLine, StorageBackend, StorageMeta } from "./StorageBackend.js";
 import { StateReplayLockError, StateReplayValidationError } from "./errors.js";
 
+export type { StorageMeta } from "./StorageBackend.js";
+
 export type Durability = "fsync" | "flush" | "none";
+
+/** Current on-disk format version written to meta.json and new log lines. */
+export const CURRENT_SCHEMA_VERSION = 2;
 
 export interface FileManagerOptions {
   storagePath: string;
@@ -16,22 +32,12 @@ export interface FileManagerOptions {
   durability?: Durability;
   /** Default: true. */
   lock?: boolean;
-  /** Default: 10_000 — a same-host lock whose PID is dead is stealable; an unreadable one only once this old. */
+  /** Default: 10_000, a same-host lock whose PID is dead is stealable; an unreadable one only once this old. */
   lockStaleMs?: number;
   /** Default: 0o600 (Unix only; no-op on Windows). */
   fileMode?: number;
   /** Default: 0o700 (Unix only; no-op on Windows). */
   dirMode?: number;
-}
-
-/** Contents of meta.json — non-secret storage metadata that lives next to the log. */
-export interface StorageMeta {
-  /** Format provenance marker. */
-  format: "statereplay";
-  schemaVersion: number;
-  createdAt: number;
-  /** base64 random salt for scrypt key derivation, generated once per deployment. */
-  kdfSalt: string;
 }
 
 interface PendingWrite {
@@ -55,15 +61,17 @@ function errnoCode(err: unknown): string | undefined {
 
 /**
  * Filesystem I/O, durability, and the advisory lock.
- * Holds every `fs` call and zero business logic — parsing, encryption, and
+ * Holds every `fs` call and zero business logic, parsing, encryption, and
  * corrupt-line classification all live in StateReplay.
  */
-export class FileManager {
+export class FileManager implements StorageBackend {
   private readonly storagePath: string;
   private readonly logFileName: string;
   private readonly logPath: string;
   private readonly metaPath: string;
+  private readonly metaTmpPath: string;
   private readonly lockPath: string;
+  private readonly compactPath: string;
   private readonly durability: Durability;
   private readonly lockEnabled: boolean;
   private readonly lockStaleMs: number;
@@ -84,7 +92,9 @@ export class FileManager {
     this.logFileName = options.logFileName ?? "events.jsonl";
     this.logPath = join(this.storagePath, this.logFileName);
     this.metaPath = join(this.storagePath, "meta.json");
+    this.metaTmpPath = join(this.storagePath, "meta.json.tmp");
     this.lockPath = join(this.storagePath, `${this.logFileName}.lock`);
+    this.compactPath = join(this.storagePath, `${this.logFileName}.compact.tmp`);
     this.durability = options.durability ?? "fsync";
     this.lockEnabled = options.lock ?? true;
     this.lockStaleMs = options.lockStaleMs ?? 10_000;
@@ -139,16 +149,11 @@ export class FileManager {
   /**
    * Stream the log via readline. Yields each raw line with a one-line lookahead so the
    * final line can be flagged. `truncated` is true only for a final line with no terminating
-   * newline (a crash mid-append) — that is what lets the caller treat *only* a genuinely
+   * newline (a crash mid-append), that is what lets the caller treat *only* a genuinely
    * truncated tail as a benign trailing partial, while a complete-but-corrupt final line is
-   * still real corruption (§7). FileManager stays free of parsing/decryption.
+   * still real corruption. FileManager stays free of parsing/decryption.
    */
-  async *replayLines(): AsyncGenerator<{
-    lineNumber: number;
-    raw: string;
-    isLast: boolean;
-    truncated: boolean;
-  }> {
+  async *replayLines(): AsyncGenerator<ReplayLine> {
     if (!(await this.exists(this.logPath))) {
       return;
     }
@@ -201,6 +206,112 @@ export class FileManager {
       return (await stat(this.logPath)).size;
     } catch {
       return 0;
+    }
+  }
+
+  /** Remove leftover compaction temp files (crash before the rename). Call only while holding the lock. */
+  async cleanupStaleCompaction(): Promise<void> {
+    await rm(this.compactPath, { force: true });
+    await rm(this.metaTmpPath, { force: true });
+  }
+
+  /**
+   * Atomically update `schemaVersion` in meta.json while preserving `format`,
+   * `createdAt`, and `kdfSalt`. No-op if already at or above `version`.
+   */
+  async updateSchemaVersion(version: number): Promise<void> {
+    const meta = await this.getMeta();
+    if (meta.schemaVersion >= version) {
+      return;
+    }
+    const updated: StorageMeta = { ...meta, schemaVersion: version };
+    let fh: FileHandle | undefined;
+    try {
+      fh = await open(this.metaTmpPath, "w", this.fileMode);
+      await fh.writeFile(`${JSON.stringify(updated)}\n`);
+      await fh.sync();
+      await fh.close();
+      fh = undefined;
+      await this.chmodSafe(this.metaTmpPath, this.fileMode);
+      await rename(this.metaTmpPath, this.metaPath);
+      await this.fsyncDir();
+    } catch (err) {
+      await fh?.close().catch(() => {});
+      await rm(this.metaTmpPath, { force: true }).catch(() => {});
+      throw err;
+    }
+  }
+
+  /** Wait until every append issued so far has been written (to the OS, at least). */
+  async drainWrites(): Promise<void> {
+    await this.drain();
+  }
+
+  /**
+   * Atomically replace the log with `lines` (each without a trailing newline), in order.
+   * Used by compaction to rewrite the log starting from its checkpoint line and re-chained
+   * entries. Crash-safe: a temp file in the same directory is written and fsynced in full,
+   * then renamed over the log and the directory fsynced, a crash at any point leaves either
+   * the old log (plus a stale temp, removed at next init) or the new one, never a mix.
+   * Callers must ensure no appends are issued concurrently.
+   */
+  async replaceLog(lines: Iterable<string>): Promise<void> {
+    await this.drain();
+    await this.closeHandle();
+    try {
+      await this.writeCompactTemp(lines);
+      await this.commitCompactTemp();
+    } catch (err) {
+      await rm(this.compactPath, { force: true }).catch(() => {});
+      throw err;
+    }
+  }
+
+  /** Step 1 of {@link replaceLog}: write + fsync the full replacement into the temp file. */
+  private async writeCompactTemp(lines: Iterable<string>): Promise<void> {
+    const fh = await open(this.compactPath, "w", this.fileMode);
+    try {
+      let chunk: string[] = [];
+      let size = 0;
+      for (const line of lines) {
+        if (line.includes("\n")) {
+          throw new StateReplayValidationError(
+            "Refusing to write a log line containing a newline character",
+          );
+        }
+        chunk.push(line, "\n");
+        size += line.length + 1;
+        if (size >= 1 << 20) {
+          await fh.write(chunk.join(""));
+          chunk = [];
+          size = 0;
+        }
+      }
+      if (chunk.length > 0) {
+        await fh.write(chunk.join(""));
+      }
+      await fh.sync();
+    } finally {
+      await fh.close();
+    }
+    await this.chmodSafe(this.compactPath, this.fileMode);
+  }
+
+  /** Step 2 of {@link replaceLog}: the atomic switch-over, then make it durable. */
+  private async commitCompactTemp(): Promise<void> {
+    await rename(this.compactPath, this.logPath);
+    await this.fsyncDir();
+  }
+
+  private async closeHandle(): Promise<void> {
+    if (this.handle !== null) {
+      try {
+        await this.handle.datasync();
+      } catch {
+        // best-effort; the replacement is built from what replay read
+      }
+      await this.handle.close();
+      this.handle = null;
     }
   }
 
@@ -293,7 +404,7 @@ export class FileManager {
     }
     const meta: StorageMeta = {
       format: "statereplay",
-      schemaVersion: 1,
+      schemaVersion: CURRENT_SCHEMA_VERSION,
       createdAt: Date.now(),
       kdfSalt: randomBytes(16).toString("base64"),
     };
@@ -381,7 +492,7 @@ export class FileManager {
         // a live process replaced it and this rm would evict the rightful holder.
         if ((await this.readLockRaw()) === snapshot) {
           await rm(this.lockPath, { force: true });
-          // Steal exactly once: a second EEXIST now means a live race → fail loud.
+          // Steal exactly once: a second EEXIST now means a live race -> fail loud.
           await this.tryAcquireLock(false);
           return;
         }
@@ -400,7 +511,7 @@ export class FileManager {
     }
   }
 
-  /** True when the on-disk lock record is ours — the only case where removing it is safe. */
+  /** True when the on-disk lock record is ours, the only case where removing it is safe. */
   private lockRecordIsOurs(raw: string): boolean {
     if (this.lockNonce === undefined) {
       return false;
@@ -421,7 +532,7 @@ export class FileManager {
     try {
       holder = JSON.parse(raw) as { pid?: unknown; hostname?: unknown };
     } catch {
-      // Unreadable/incomplete record (crash mid-creation) — stale only once old enough.
+      // Unreadable/incomplete record (crash mid-creation), stale only once old enough.
       return this.lockOlderThanStale();
     }
     const pid = typeof holder.pid === "number" ? holder.pid : undefined;
@@ -430,7 +541,7 @@ export class FileManager {
       return this.lockOlderThanStale();
     }
     if (host !== hostname()) {
-      // Different host — we cannot probe liveness, and never steal across hosts on age alone.
+      // Different host, we cannot probe liveness, and never steal across hosts on age alone.
       return false;
     }
     return !pidAlive(pid);

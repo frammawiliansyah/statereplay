@@ -93,10 +93,12 @@ describe("integration: log tampering", () => {
 
     const lines = await readLines(dir);
     const injected = JSON.stringify({
-      v: 1,
+      v: 2,
+      seq: 2,
       id: "job-evil",
       ts: Date.now(),
       payload: { step: "PAYOUT", status: "SUCCESS" },
+      hash: "0".repeat(64),
     });
     await writeFile(logPath(dir), `${lines[0]}\n${injected}\n`);
 

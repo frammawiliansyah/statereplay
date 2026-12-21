@@ -1,4 +1,4 @@
-# Normalize line endings — Biome enforces LF; Windows CI checks out with CRLF otherwise.
+# Normalize line endings - Biome enforces LF; Windows CI checks out with CRLF otherwise.
 * text=auto eol=lf
 
 # Windows scripts may keep CRLF
