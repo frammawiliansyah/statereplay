@@ -50,6 +50,26 @@ export interface StateReplayOptions {
    * In-memory only — never written to the log. `0` disables history. Default: 50.
    */
   historyLimit?: number;
+  /**
+   * Compact the log automatically after a write once the log is at least `minBytes`
+   * AND total events / live ids exceeds `ratio`. Default: disabled.
+   */
+  autoCompact?: AutoCompactOptions;
+}
+
+export interface AutoCompactOptions {
+  /** Do not compact while the log is this size (bytes) or smaller. */
+  minBytes: number;
+  /** Compact when `eventCount / idCount` is greater than this (e.g. 2 = half the log is dead). */
+  ratio: number;
+}
+
+/** Outcome of a `compact()` call. */
+export interface CompactionResult {
+  eventsBefore: number;
+  eventsAfter: number;
+  bytesBefore: number;
+  bytesAfter: number;
 }
 
 /** Options for `runStep`. */
@@ -81,6 +101,8 @@ export interface StateReplayStats {
   lastReplayDurationMs: number;
   /** Timestamp of the last successful `setState`, or null if none yet. */
   lastWriteAt: number | null;
+  /** Number of completed log compactions by this instance. */
+  compactions: number;
 }
 
 /** Event map for the typed EventEmitter (see `StateReplay`). */

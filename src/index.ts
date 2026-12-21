@@ -27,6 +27,8 @@ export {
 } from "./core/errors.js";
 export type {
   RunStepOptions,
+  AutoCompactOptions,
+  CompactionResult,
   StateChangeEvent,
   StateEntry,
   StatePayload,

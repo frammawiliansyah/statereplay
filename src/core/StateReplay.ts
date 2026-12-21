@@ -1,5 +1,6 @@
 import { EventEmitter } from "node:events";
 import type {
+  CompactionResult,
   RunStepOptions,
   StateChangeEvent,
   StateEntry,
@@ -111,7 +112,10 @@ export class StateReplay<TData = Record<string, unknown>> extends EventEmitter {
     logSizeBytes: 0,
     lastReplayDurationMs: 0,
     lastWriteAt: null,
+    compactions: 0,
   };
+  /** Set while a compaction runs; `setState` waits on it so no append interleaves. */
+  private compaction?: { done: Promise<void>; result: Promise<CompactionResult> };
   private closed = false;
   private _ready = false;
   private initPromise?: Promise<void>;
@@ -165,6 +169,7 @@ export class StateReplay<TData = Record<string, unknown>> extends EventEmitter {
     await this.fileManager.ensureStorage();
     await this.fileManager.acquireLock();
     try {
+      await this.fileManager.cleanupStaleCompaction();
       if (this.encryptEnabled && this.options.secretKey !== undefined) {
         const meta = await this.fileManager.getMeta();
         this.encryptionKey = CryptoUtil.resolveKey(
@@ -198,6 +203,12 @@ export class StateReplay<TData = Record<string, unknown>> extends EventEmitter {
     }
     this.validateId(id);
     this.validatePayload(payload);
+    while (this.compaction !== undefined) {
+      await this.compaction.done;
+    }
+    if (this.closed) {
+      throw new StateReplayClosedError("setState called after close()");
+    }
     const stored: StatePayload<TData> = { ...payload, timestamp: payload.timestamp ?? Date.now() };
     const line = JSON.stringify(this.buildEntry(id, stored));
     // Issue the append NOW (synchronously) so concurrent setState calls reach FileManager in the
@@ -309,7 +320,41 @@ export class StateReplay<TData = Record<string, unknown>> extends EventEmitter {
     }
     this.closed = true;
     await this.writeQueue.catch(() => {});
+    await this.compaction?.result.catch(() => {});
     await this.fileManager.close();
+  }
+
+  /**
+   * Rewrite the log so it holds only the latest line per id (same on-disk format; encrypted
+   * lines are reused verbatim, so their AAD stays valid). Runs under the write gate — no
+   * `setState` append interleaves — and is crash-safe (see ADR 005). Concurrent calls share
+   * one run.
+   */
+  async compact(): Promise<CompactionResult> {
+    if (this.closed) {
+      throw new StateReplayClosedError("compact called after close()");
+    }
+    if (this.compaction !== undefined) {
+      return this.compaction.result;
+    }
+    let release!: () => void;
+    const done = new Promise<void>((r) => {
+      release = r;
+    });
+    const result = (async () => {
+      try {
+        if (!this._ready) {
+          await this.init();
+        }
+        await this.writeQueue;
+        return await this.runCompaction();
+      } finally {
+        this.compaction = undefined;
+        release();
+      }
+    })();
+    this.compaction = { done, result };
+    return result;
   }
 
   // --- internals -------------------------------------------------------------
@@ -327,6 +372,51 @@ export class StateReplay<TData = Record<string, unknown>> extends EventEmitter {
     this.stats.logSizeBytes += Buffer.byteLength(line, "utf8") + 1;
     const event: StateChangeEvent<TData> = { id, previous, current };
     this.emit("change", event);
+    this.maybeAutoCompact();
+  }
+
+  private maybeAutoCompact(): void {
+    const cfg = this.options.autoCompact;
+    if (cfg === undefined || this.closed || this.compaction !== undefined) {
+      return;
+    }
+    const { eventCount, idCount, logSizeBytes } = this.stats;
+    if (logSizeBytes <= cfg.minBytes || idCount === 0 || eventCount / idCount <= cfg.ratio) {
+      return;
+    }
+    this.compact().catch((err: unknown) => {
+      // Background maintenance must not crash the process; surface it only if someone listens.
+      if (this.listenerCount("error") > 0) {
+        this.emit("error", toError(err));
+      }
+    });
+  }
+
+  /** Stream the log keeping the last valid raw line per id, then atomically swap it in. */
+  private async runCompaction(): Promise<CompactionResult> {
+    await this.fileManager.drainWrites();
+    const bytesBefore = await this.fileManager.byteSize();
+    const eventsBefore = this.stats.eventCount;
+    // Map preserves first-seen order, so replay of the new log yields the same id order.
+    const latest = new Map<string, string>();
+    for await (const { lineNumber, raw, truncated } of this.fileManager.replayLines()) {
+      try {
+        latest.set(this.decodeLine(raw).id, raw);
+      } catch (err) {
+        // Same rule as replay: tolerant skips (and the line is dropped), strict aborts compaction.
+        this.handleCorruptLine(lineNumber, truncated, err);
+      }
+    }
+    await this.fileManager.replaceLog(latest.values());
+    this.stats.eventCount = latest.size;
+    this.stats.logSizeBytes = await this.fileManager.byteSize();
+    this.stats.compactions += 1;
+    return {
+      eventsBefore,
+      eventsAfter: latest.size,
+      bytesBefore,
+      bytesAfter: this.stats.logSizeBytes,
+    };
   }
 
   private recordHistory(id: string, payload: Readonly<StatePayload<TData>>): void {
