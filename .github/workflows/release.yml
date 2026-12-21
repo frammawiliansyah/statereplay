@@ -22,7 +22,7 @@ jobs:
       # is merged and no changesets remain, publishes to npm and pushes the tag.
       - uses: changesets/action@v1
         with:
-          version: npx changeset version
+          version: npm run version-packages
           publish: npm run release
           title: 'chore: version packages'
           commit: 'chore: version packages'

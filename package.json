@@ -29,9 +29,7 @@
   "types": "./dist/index.d.ts",
   "typesVersions": {
     "*": {
-      "express": [
-        "./dist/express/index.d.ts"
-      ]
+      "express": ["./dist/express/index.d.ts"]
     }
   },
   "exports": {
@@ -56,11 +54,7 @@
       }
     }
   },
-  "files": [
-    "dist",
-    "LICENSE",
-    "README.md"
-  ],
+  "files": ["dist", "LICENSE", "README.md"],
   "engines": {
     "node": ">=18"
   },
@@ -74,6 +68,7 @@
     "test:coverage": "vitest run --coverage",
     "bench": "node --expose-gc --import tsx bench/setState.bench.ts",
     "attw": "attw --pack",
+    "version-packages": "changeset version && biome format --write package.json",
     "release": "npm run build && changeset publish",
     "prepublishOnly": "npm run lint && npm run typecheck && npm run test && npm run build && npm run attw"
   },
