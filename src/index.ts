@@ -26,7 +26,9 @@ export {
   StateReplayValidationError,
 } from "./core/errors.js";
 export type {
+  RunStepOptions,
   StateChangeEvent,
+  StateEntry,
   StatePayload,
   StateReplayEventMap,
   StateReplayOptions,

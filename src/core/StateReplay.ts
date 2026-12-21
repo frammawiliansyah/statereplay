@@ -1,6 +1,8 @@
 import { EventEmitter } from "node:events";
 import type {
+  RunStepOptions,
   StateChangeEvent,
+  StateEntry,
   StatePayload,
   StateReplayEventMap,
   StateReplayOptions,
@@ -19,6 +21,11 @@ import {
 
 const CURRENT_SCHEMA_VERSION = 1 as const;
 const MAX_ID_LENGTH = 256;
+const DEFAULT_HISTORY_LIMIT = 50;
+const INCOMPLETE_STATUSES: ReadonlySet<StateStatus> = new Set<StateStatus>([
+  "PROCESSING",
+  "PENDING",
+]);
 const VALID_STATUSES: ReadonlySet<StateStatus> = new Set<StateStatus>([
   "PENDING",
   "PROCESSING",
@@ -95,6 +102,8 @@ export class StateReplay<TData = Record<string, unknown>> extends EventEmitter {
   private encryptionKey?: Buffer;
 
   private readonly cache = new Map<string, StatePayload<TData>>();
+  private readonly history = new Map<string, Readonly<StatePayload<TData>>[]>();
+  private readonly historyLimit: number;
   private writeQueue: Promise<void> = Promise.resolve();
   private readonly stats: StateReplayStats = {
     eventCount: 0,
@@ -112,6 +121,11 @@ export class StateReplay<TData = Record<string, unknown>> extends EventEmitter {
     this.options = options;
     this.tolerantReplay = options.tolerantReplay ?? true;
     this.encryptEnabled = options.encrypt ?? false;
+    const historyLimit = options.historyLimit ?? DEFAULT_HISTORY_LIMIT;
+    if (!Number.isInteger(historyLimit) || historyLimit < 0) {
+      throw new StateReplayConfigError("historyLimit must be a non-negative integer");
+    }
+    this.historyLimit = historyLimit;
     this.fileManager = new FileManager({
       storagePath: options.storagePath,
       logFileName: options.logFileName,
@@ -167,6 +181,7 @@ export class StateReplay<TData = Record<string, unknown>> extends EventEmitter {
       // Release the lock we just took — otherwise a strict-mode replay failure
       // leaves a live lockfile behind and no instance able to use it.
       this.cache.clear();
+      this.history.clear();
       await this.fileManager.close().catch(() => {});
       throw err;
     }
@@ -215,6 +230,75 @@ export class StateReplay<TData = Record<string, unknown>> extends EventEmitter {
     return [...this.cache.keys()];
   }
 
+  /** Entries whose latest status is `status`, as ids plus cloned payloads (cache order). */
+  listByStatus(status: StateStatus): StateEntry<TData>[] {
+    const out: StateEntry<TData>[] = [];
+    for (const [id, payload] of this.cache) {
+      if (payload.status === status) {
+        out.push({ id, payload: cloneFrozen(payload) });
+      }
+    }
+    return out;
+  }
+
+  /** Entries whose latest status is PROCESSING or PENDING — the work a crash left unfinished. */
+  getIncomplete(): StateEntry<TData>[] {
+    const out: StateEntry<TData>[] = [];
+    for (const [id, payload] of this.cache) {
+      if (INCOMPLETE_STATUSES.has(payload.status)) {
+        out.push({ id, payload: cloneFrozen(payload) });
+      }
+    }
+    return out;
+  }
+
+  /**
+   * In-memory transition history for `id`, oldest first, capped at `historyLimit`.
+   * Rebuilt from the log on replay; never persisted separately.
+   */
+  getHistory(id: string): ReadonlyArray<Readonly<StatePayload<TData>>> {
+    return (this.history.get(id) ?? []).map((p) => cloneFrozen(p));
+  }
+
+  /**
+   * Run `fn` at most once per (id, step) across crashes. If the latest state for `id` is this
+   * `step` with status SUCCESS/COMPLETED, returns its stored `data` without calling `fn`.
+   * Otherwise records PROCESSING, runs `fn`, then records SUCCESS (data = result) — or FAILED
+   * (error = message) and rethrows. A leftover PROCESSING from a crash re-runs `fn`, so it must
+   * still be idempotent or guarded. Concurrent calls for the same id are not de-duplicated.
+   */
+  async runStep<T extends TData = TData>(
+    id: string,
+    step: string,
+    fn: () => Promise<T> | T,
+    opts?: RunStepOptions,
+  ): Promise<T> {
+    const current = this.getState(id);
+    if (
+      current?.step === step &&
+      (current.status === "SUCCESS" || current.status === "COMPLETED")
+    ) {
+      return structuredClone(current.data) as T;
+    }
+    const meta = opts?.meta;
+    const withMeta = (p: StatePayload<TData>): StatePayload<TData> =>
+      meta === undefined ? p : { ...p, meta: { ...meta } };
+    await this.setState(id, withMeta({ step, status: "PROCESSING" }));
+    let result: T;
+    try {
+      result = await fn();
+    } catch (err) {
+      try {
+        await this.setState(id, withMeta({ step, status: "FAILED", error: errMessage(err) }));
+      } catch {
+        // Recording the failure is best-effort; the caller must see the original error.
+      }
+      throw err;
+    }
+    await this.setState(id, withMeta({ step, status: "SUCCESS", data: result }));
+    return result;
+  }
+
   getStats(): StateReplayStats {
     return { ...this.stats };
   }
@@ -236,12 +320,28 @@ export class StateReplay<TData = Record<string, unknown>> extends EventEmitter {
     const previous = cachedPrev === undefined ? null : cloneFrozen(cachedPrev);
     const current = cloneFrozen(payload);
     this.cache.set(id, current);
+    this.recordHistory(id, current);
     this.stats.eventCount += 1;
     this.stats.lastWriteAt = payload.timestamp ?? Date.now();
     this.stats.idCount = this.cache.size;
     this.stats.logSizeBytes += Buffer.byteLength(line, "utf8") + 1;
     const event: StateChangeEvent<TData> = { id, previous, current };
     this.emit("change", event);
+  }
+
+  private recordHistory(id: string, payload: Readonly<StatePayload<TData>>): void {
+    if (this.historyLimit === 0) {
+      return;
+    }
+    let list = this.history.get(id);
+    if (list === undefined) {
+      list = [];
+      this.history.set(id, list);
+    }
+    list.push(payload);
+    if (list.length > this.historyLimit) {
+      list.splice(0, list.length - this.historyLimit);
+    }
   }
 
   private buildEntry(id: string, payload: StatePayload<TData>): LogEntry<TData> {
@@ -270,7 +370,9 @@ export class StateReplay<TData = Record<string, unknown>> extends EventEmitter {
     for await (const { lineNumber, raw, truncated } of this.fileManager.replayLines()) {
       try {
         const { id, payload } = this.decodeLine(raw);
-        this.cache.set(id, cloneFrozen(payload));
+        const frozen = cloneFrozen(payload);
+        this.cache.set(id, frozen);
+        this.recordHistory(id, frozen);
         this.stats.eventCount += 1;
       } catch (err) {
         this.handleCorruptLine(lineNumber, truncated, err);

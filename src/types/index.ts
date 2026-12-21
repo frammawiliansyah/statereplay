@@ -17,7 +17,7 @@ export interface StatePayload<TData = Record<string, unknown>> {
   error?: string;
   /** Auto-filled by StateReplay if omitted. */
   timestamp?: number;
-  /** Free-form metadata (v1.1) — e.g. attempt count. */
+  /** Free-form, JSON-serializable metadata that rides along with the record — e.g. attempt count or a correlation id. Never interpreted by StateReplay. */
   meta?: Record<string, unknown>;
 }
 
@@ -45,6 +45,23 @@ export interface StateReplayOptions {
   autoInit?: boolean;
   /** Skip corrupt lines vs throw on interior corruption. Default: true (tolerant). */
   tolerantReplay?: boolean;
+  /**
+   * Max transitions kept in memory per id for `getHistory(id)` (oldest dropped first).
+   * In-memory only — never written to the log. `0` disables history. Default: 50.
+   */
+  historyLimit?: number;
+}
+
+/** Options for `runStep`. */
+export interface RunStepOptions {
+  /** Copied to `meta` on the PROCESSING / SUCCESS / FAILED records `runStep` writes. */
+  meta?: Record<string, unknown>;
+}
+
+/** An id with a clone of its current payload, as returned by `listByStatus` / `getIncomplete`. */
+export interface StateEntry<TData = Record<string, unknown>> {
+  id: string;
+  payload: Readonly<StatePayload<TData>>;
 }
 
 export interface StateChangeEvent<TData = Record<string, unknown>> {

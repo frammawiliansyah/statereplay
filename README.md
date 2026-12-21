@@ -34,24 +34,27 @@ npm install statereplay
 ```ts
 import { createStateReplay } from "statereplay";
 
-const replay = await createStateReplay({ storagePath: "./.statereplay" });
+const replay = await createStateReplay<{ txHash: string }>({ storagePath: "./.statereplay" });
 
-const id = "transfer-001";
-
-// If last run crashed, its state is already back in memory at this point.
-if (replay.getState(id)?.status === "SUCCESS") {
-  console.log("Already done, nothing to do.");
-} else {
-  // Record the intent *before* doing the risky thing.
-  await replay.setState(id, { step: "CEX_WITHDRAWAL", status: "PROCESSING" });
-  const txHash = await withdraw();
-  await replay.setState(id, { step: "CEX_WITHDRAWAL", status: "SUCCESS", data: { txHash } });
-}
+// First run: records PROCESSING, runs withdraw(), records SUCCESS with { txHash }.
+// After a crash and restart: if the step already succeeded, withdraw() is skipped
+// and the stored { txHash } is returned.
+const { txHash } = await replay.runStep("transfer-001", "CEX_WITHDRAWAL", async () => ({
+  txHash: await withdraw(),
+}));
 
 await replay.close();
 ```
 
-The one habit that makes all of this work: write `PROCESSING` before a risky side effect and `SUCCESS` (or `FAILED`) after it. Do that and a crash always leaves a durable record of what was attempted. On restart you'll see the lingering `PROCESSING` and re-run that step, which is why the step itself needs to be idempotent or guarded. The whole point is that nothing gets silently skipped.
+`runStep` bakes in the one habit that makes all of this work: write `PROCESSING` before a risky side effect and `SUCCESS` (or `FAILED`) after it. A crash always leaves a durable record of what was attempted. If the process died mid-step, you'll see the lingering `PROCESSING` on restart and `runStep` runs the step again, which is why the step itself needs to be idempotent or guarded. The whole point is that nothing gets silently skipped.
+
+Prefer to drive it by hand? `setState` is the primitive underneath:
+
+```ts
+await replay.setState(id, { step: "CEX_WITHDRAWAL", status: "PROCESSING" });
+const txHash = await withdraw();
+await replay.setState(id, { step: "CEX_WITHDRAWAL", status: "SUCCESS", data: { txHash } });
+```
 
 ## Durability and locking
 
@@ -89,12 +92,48 @@ It's the wrong tool as a general-purpose database, for coordinating work across 
 | `getState(id)` | `Readonly<StatePayload> \| undefined` | A frozen deep clone, so reading it can't mutate the cache. |
 | `getAllStates()` | `ReadonlyMap<string, Readonly<StatePayload>>` | A snapshot of clones. |
 | `listIds()` | `string[]` | The ids currently held in memory. |
+| `runStep(id, step, fn, opts?)` | `Promise<T>` | Runs `fn` once per step across crashes; see [Running steps](#running-steps-with-runstep). |
+| `listByStatus(status)` | `StateEntry[]` | `{ id, payload }` for every id whose latest status matches. Payloads are frozen clones. |
+| `getIncomplete()` | `StateEntry[]` | Ids whose latest status is `PROCESSING` or `PENDING`: what a crash left unfinished. |
+| `getHistory(id)` | `ReadonlyArray<Readonly<StatePayload>>` | In-memory transitions for one id, oldest first. See [History](#history). |
 | `getStats()` | `StateReplayStats` | `eventCount`, `idCount`, `logSizeBytes`, and friends. |
 | `close()` | `Promise<void>` | Drains pending writes, closes the file handle, releases the lock. |
 
 It's an `EventEmitter` too. You can listen for `ready`, `change` (`{ id, previous, current }`), `replayWarning` (`{ lineNumber, message, fatal }`), and `error`, all typed through the `StateReplay<TData>` generic.
 
-A `StatePayload<TData>` is `{ step, status, data?, error?, timestamp? }`, where `status` is one of `"PENDING" | "PROCESSING" | "SUCCESS" | "FAILED" | "COMPLETED"`. The `data` field is yours, typed via `TData`; `timestamp` is filled in for you if you leave it out.
+A `StatePayload<TData>` is `{ step, status, data?, error?, timestamp?, meta? }`, where `status` is one of `"PENDING" | "PROCESSING" | "SUCCESS" | "FAILED" | "COMPLETED"`. The `data` field is yours, typed via `TData`; `timestamp` is filled in for you if you leave it out.
+
+`meta` is free-form, JSON-serializable metadata that travels with the record: an attempt counter, a correlation id, the worker that wrote it. StateReplay stores and replays it but never interprets it. It's persisted like `data` (and encrypted with it when `encrypt` is on), and it's the right place for bookkeeping you don't want mixed into your step's result:
+
+```ts
+await replay.setState(id, { step: "CEX_WITHDRAWAL", status: "PROCESSING", meta: { attempt: 2 } });
+```
+
+## Running steps with `runStep`
+
+```ts
+const result = await replay.runStep(id, "STEP_NAME", async () => doTheThing(), { meta: { attempt: 1 } });
+```
+
+- If the latest state for `id` is this `step` with status `SUCCESS` or `COMPLETED`, it returns the stored `data` and does **not** call `fn`.
+- Otherwise it writes `PROCESSING`, awaits `fn`, then writes `SUCCESS` with `data` set to the result.
+- If `fn` throws, it writes `FAILED` with `error` set to the message, then rethrows the original error. Calling `runStep` again retries.
+- `opts.meta` is copied onto each record it writes. The result type follows `TData`, and it must be JSON-serializable.
+
+Things to know: the check is against the *latest* state of the id, so each id is a sequence of steps and only the most recent one is remembered (use a distinct id per step if you need to skip earlier ones too). Concurrent `runStep` calls for the same id aren't de-duplicated. A step left in `PROCESSING` by a crash re-runs.
+
+### Finding unfinished work
+
+```ts
+for (const { id, payload } of replay.getIncomplete()) {
+  console.log(`resuming ${id} at ${payload.step}`);
+}
+replay.listByStatus("FAILED"); // [{ id, payload }, ...]
+```
+
+### History
+
+`getHistory(id)` returns that id's transitions, oldest first, kept in memory and rebuilt from the log on startup. It's capped per id by the `historyLimit` option (default `50`, oldest dropped first; `0` disables it). It's never written to disk, so the log format is unchanged, and it only covers what's still in the log.
 
 ## Encryption
 
