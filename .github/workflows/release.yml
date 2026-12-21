@@ -15,7 +15,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with: { fetch-depth: 0 }
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with: { node-version: 20, cache: npm, registry-url: 'https://registry.npmjs.org' }
       - run: npm ci
       # Opens a "Version Packages" PR when changesets are pending; when that PR
