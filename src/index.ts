@@ -1,5 +1,5 @@
 /**
- * StateReplay — public API.
+ * StateReplay, public API.
  *
  * Persist workflow state to a durable, append-only JSONL log and replay it on
  * restart so a crashed multi-step process resumes without re-running dangerous

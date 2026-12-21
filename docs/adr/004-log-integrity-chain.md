@@ -1,4 +1,4 @@
-# ADR 004 — Log integrity chain
+# ADR 004 - Log integrity chain
 
 - **Status:** Proposed
 - **Date:** 2026-12-21

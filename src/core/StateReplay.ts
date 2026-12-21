@@ -55,7 +55,7 @@ interface LogEntryEncrypted {
 
 type LogEntry<TData> = LogEntryPlain<TData> | LogEntryEncrypted;
 
-/** Frozen deep clone — the read/event boundary that keeps the live cache unreachable to callers. */
+/** Frozen deep clone, the read/event boundary that keeps the live cache unreachable to callers. */
 function cloneFrozen<T>(value: T): Readonly<T> {
   return Object.freeze(structuredClone(value));
 }
@@ -92,9 +92,9 @@ export interface StateReplay<TData = Record<string, unknown>> {
 
 /**
  * Orchestrator: in-memory cache, public API, typed events, stats, lifecycle.
- * Holds zero raw `fs` calls — all I/O is delegated to {@link FileManager}.
+ * Holds zero raw `fs` calls, all I/O is delegated to {@link FileManager}.
  */
-// biome-ignore lint/suspicious/noUnsafeDeclarationMerging: interface adds only typed on/once/off/emit overloads — the spec's typed-EventEmitter pattern (§9.1).
+// biome-ignore lint/suspicious/noUnsafeDeclarationMerging: interface adds only typed on/once/off/emit overloads (typed-EventEmitter pattern).
 export class StateReplay<TData = Record<string, unknown>> extends EventEmitter {
   private readonly options: StateReplayOptions;
   private readonly fileManager: FileManager;
@@ -138,7 +138,7 @@ export class StateReplay<TData = Record<string, unknown>> extends EventEmitter {
       lockStaleMs: options.lockStaleMs,
     });
     if (options.autoInit === true) {
-      // Advanced path: a failed init surfaces on the 'error' channel (see the factory docs, §9.4).
+      // Advanced path: a failed init surfaces on the 'error' channel (see the factory docs).
       this.init().catch((err) => this.emit("error", toError(err)));
     }
   }
@@ -148,7 +148,7 @@ export class StateReplay<TData = Record<string, unknown>> extends EventEmitter {
     return this._ready;
   }
 
-  /** Idempotent: ensureStorage → acquireLock → replay → emit('ready'). */
+  /** Idempotent: ensureStorage -> acquireLock -> replay -> emit('ready'). */
   async init(): Promise<void> {
     if (this._ready) {
       return;
@@ -183,7 +183,7 @@ export class StateReplay<TData = Record<string, unknown>> extends EventEmitter {
       this.stats.idCount = this.cache.size;
       this.stats.logSizeBytes = await this.fileManager.byteSize();
     } catch (err) {
-      // Release the lock we just took — otherwise a strict-mode replay failure
+      // Release the lock we just took, otherwise a strict-mode replay failure
       // leaves a live lockfile behind and no instance able to use it.
       this.cache.clear();
       this.history.clear();
@@ -212,7 +212,7 @@ export class StateReplay<TData = Record<string, unknown>> extends EventEmitter {
     const stored: StatePayload<TData> = { ...payload, timestamp: payload.timestamp ?? Date.now() };
     const line = JSON.stringify(this.buildEntry(id, stored));
     // Issue the append NOW (synchronously) so concurrent setState calls reach FileManager in the
-    // same tick and share a single group-committed fsync — that is what makes `fsync` viable as the
+    // same tick and share a single group-committed fsync, that is what makes `fsync` viable as the
     // default. The cache/stat/event apply is still serialized in call order via writeQueue, and
     // never runs before this line's durability level is met.
     const durable = this.fileManager.appendLine(line);
@@ -252,7 +252,7 @@ export class StateReplay<TData = Record<string, unknown>> extends EventEmitter {
     return out;
   }
 
-  /** Entries whose latest status is PROCESSING or PENDING — the work a crash left unfinished. */
+  /** Entries whose latest status is PROCESSING or PENDING, the work a crash left unfinished. */
   getIncomplete(): StateEntry<TData>[] {
     const out: StateEntry<TData>[] = [];
     for (const [id, payload] of this.cache) {
@@ -274,7 +274,7 @@ export class StateReplay<TData = Record<string, unknown>> extends EventEmitter {
   /**
    * Run `fn` at most once per (id, step) across crashes. If the latest state for `id` is this
    * `step` with status SUCCESS/COMPLETED, returns its stored `data` without calling `fn`.
-   * Otherwise records PROCESSING, runs `fn`, then records SUCCESS (data = result) — or FAILED
+   * Otherwise records PROCESSING, runs `fn`, then records SUCCESS (data = result), or FAILED
    * (error = message) and rethrows. A leftover PROCESSING from a crash re-runs `fn`, so it must
    * still be idempotent or guarded. Concurrent calls for the same id are not de-duplicated.
    */
@@ -326,8 +326,8 @@ export class StateReplay<TData = Record<string, unknown>> extends EventEmitter {
 
   /**
    * Rewrite the log so it holds only the latest line per id (same on-disk format; encrypted
-   * lines are reused verbatim, so their AAD stays valid). Runs under the write gate — no
-   * `setState` append interleaves — and is crash-safe (see ADR 005). Concurrent calls share
+   * lines are reused verbatim, so their AAD stays valid). Runs under the write gate, no
+   * `setState` append interleaves, and is crash-safe (see ADR 005). Concurrent calls share
    * one run.
    */
   async compact(): Promise<CompactionResult> {
@@ -359,7 +359,7 @@ export class StateReplay<TData = Record<string, unknown>> extends EventEmitter {
 
   // --- internals -------------------------------------------------------------
 
-  /** Apply an already-durable write to the cache, stats, and `change` event — serialized in call order. */
+  /** Apply an already-durable write to the cache, stats, and `change` event, serialized in call order. */
   private applyWrite(id: string, payload: StatePayload<TData>, line: string): void {
     const cachedPrev = this.cache.get(id);
     const previous = cachedPrev === undefined ? null : cloneFrozen(cachedPrev);
@@ -473,7 +473,7 @@ export class StateReplay<TData = Record<string, unknown>> extends EventEmitter {
   private decodeLine(raw: string): { id: string; payload: StatePayload<TData> } {
     const parsed = JSON.parse(raw) as Record<string, unknown>;
     if (parsed.v !== CURRENT_SCHEMA_VERSION) {
-      // Unknown/newer schema version (file written by a newer StateReplay) → corrupt-line rule (§7).
+      // Unknown/newer schema version (file written by a newer StateReplay) -> corrupt-line rule.
       throw new StateReplayValidationError(`Unsupported log schema version: ${String(parsed.v)}`);
     }
     if (typeof parsed.id !== "string") {
@@ -529,7 +529,7 @@ export class StateReplay<TData = Record<string, unknown>> extends EventEmitter {
 
   private handleCorruptLine(lineNumber: number, truncated: boolean, err: unknown): void {
     if (truncated) {
-      // Truncated tail (crash mid-append): benign — never fatal, even in strict mode (§7).
+      // Truncated tail (crash mid-append): benign, never fatal, even in strict mode.
       this.emit("replayWarning", {
         lineNumber,
         message: `Skipped trailing partial line: ${errMessage(err)}`,
@@ -584,8 +584,8 @@ export class StateReplay<TData = Record<string, unknown>> extends EventEmitter {
     }
     try {
       // The cache stores a structured clone, so anything JSON tolerates but
-      // structuredClone rejects (functions, symbols) must fail here — before the
-      // line is made durable — or the log and the cache would diverge.
+      // structuredClone rejects (functions, symbols) must fail here, before the
+      // line is made durable, or the log and the cache would diverge.
       structuredClone(payload);
     } catch (err) {
       throw new StateReplayValidationError("payload must be structured-cloneable", {
@@ -597,7 +597,7 @@ export class StateReplay<TData = Record<string, unknown>> extends EventEmitter {
 
 /**
  * Recommended entry point: constructs and awaits `init()`.
- * A failed init rejects the returned promise — no floating-promise footgun.
+ * A failed init rejects the returned promise, no floating-promise footgun.
  */
 export async function createStateReplay<TData = Record<string, unknown>>(
   options: StateReplayOptions,

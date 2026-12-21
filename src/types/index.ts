@@ -17,7 +17,7 @@ export interface StatePayload<TData = Record<string, unknown>> {
   error?: string;
   /** Auto-filled by StateReplay if omitted. */
   timestamp?: number;
-  /** Free-form, JSON-serializable metadata that rides along with the record — e.g. attempt count or a correlation id. Never interpreted by StateReplay. */
+  /** Free-form, JSON-serializable metadata that rides along with the record, e.g. attempt count or a correlation id. Never interpreted by StateReplay. */
   meta?: Record<string, unknown>;
 }
 
@@ -47,7 +47,7 @@ export interface StateReplayOptions {
   tolerantReplay?: boolean;
   /**
    * Max transitions kept in memory per id for `getHistory(id)` (oldest dropped first).
-   * In-memory only — never written to the log. `0` disables history. Default: 50.
+   * In-memory only, never written to the log. `0` disables history. Default: 50.
    */
   historyLimit?: number;
   /**

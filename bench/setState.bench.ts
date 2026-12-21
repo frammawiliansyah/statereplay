@@ -1,5 +1,5 @@
 /**
- * StateReplay benchmarks — run via `npm run bench`.
+ * StateReplay benchmarks, run via `npm run bench`.
  *
  * Suites:
  *   1. setState throughput + p50/p99 across none / flush / fsync / fsync+group-commit
@@ -67,7 +67,7 @@ await seed.close();
 const seedBytes = (await stat(join(replayDir, "events.jsonl"))).size;
 
 group(`replay (${SEED_LINES} lines, ${(seedBytes / 1e6).toFixed(1)} MB)`, () => {
-  bench("createStateReplay → cold replay", async () => {
+  bench("createStateReplay -> cold replay", async () => {
     const sr = await createStateReplay({ storagePath: replayDir, lock: false });
     await sr.close();
   });
@@ -88,9 +88,9 @@ maybeGc?.();
 const delta = process.memoryUsage().heapUsed - before;
 await memReplay.close();
 
-const gcNote = maybeGc ? "" : " — run with `node --expose-gc` for a tighter estimate";
+const gcNote = maybeGc ? "" : ", run with `node --expose-gc` for a tighter estimate";
 console.log(
-  `\nmemory: ~${Math.round(delta / SEED_LINES)} bytes/id over ${SEED_LINES} ids (heapUsed Δ ${(delta / 1e6).toFixed(1)} MB)${gcNote}`,
+  `\nmemory: ~${Math.round(delta / SEED_LINES)} bytes/id over ${SEED_LINES} ids (heapUsed delta ${(delta / 1e6).toFixed(1)} MB)${gcNote}`,
 );
 
 await Promise.all([noneReplay.close(), flushReplay.close(), fsyncReplay.close()]);

@@ -52,7 +52,7 @@ describe("integration: crash simulation", () => {
     const a = await createStateReplay({ storagePath: dir, lock: false });
     await a.setState("job-1", { step: "INIT", status: "PROCESSING" });
     await a.close();
-    // A partial line with NO terminating newline — exactly what a crash mid-append leaves.
+    // A partial line with NO terminating newline, exactly what a crash mid-append leaves.
     await appendFile(join(dir, "events.jsonl"), '{"v":1,"id":"job-2","ts":1,"payl');
 
     const sr = new StateReplay({ storagePath: dir, lock: false });

@@ -1,4 +1,4 @@
-# ADR 005 — Log compaction (snapshot-and-rename)
+# ADR 005 - Log compaction (snapshot-and-rename)
 
 - **Status:** Accepted
 - **Date:** 2026-12-21
@@ -17,11 +17,11 @@
 4. **Swap.** `rename(tmp, log)` is atomic on POSIX (and replaces on Windows), followed by an `fsync` of the directory. The append handle is closed before and lazily reopened on the new inode after.
 5. **Stats.** `eventCount` becomes the number of lines kept, `logSizeBytes` the new size, `compactions` increments.
 
-**On-disk format is unchanged.** Lines are copied verbatim — nothing is re-serialised.
+**On-disk format is unchanged.** Lines are copied verbatim, nothing is re-serialised.
 
 **Encryption.** Encrypted lines are reused as-is rather than re-encrypted. Their GCM tag is bound to `v|id|ts` (see `CryptoUtil.aad`), which does not change, so they stay valid; avoiding re-encryption also avoids needing the plaintext/AAD again and never produces a second ciphertext for the same record. Each line is verified while being read, so a forged or moved ciphertext is rejected exactly as in replay.
 
-**Corrupt lines.** The same rule as replay (§7): tolerant mode skips (emitting `replayWarning`) and the line is dropped from the snapshot; `tolerantReplay: false` aborts the compaction with the original log untouched, so evidence is never silently discarded in strict mode.
+**Corrupt lines.** The same rule as replay: tolerant mode skips (emitting `replayWarning`) and the line is dropped from the snapshot; `tolerantReplay: false` aborts the compaction with the original log untouched, so evidence is never silently discarded in strict mode.
 
 **Crash safety.** Before the rename the old log is untouched (a crash leaves only a stale temp); after it the new log is complete (the temp was fully fsynced first). Stale `<log>.compact.tmp` files are removed during `init()` after the lock is acquired. If compaction throws, the temp file is removed and the old log keeps serving appends.
 

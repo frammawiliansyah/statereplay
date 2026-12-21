@@ -1,4 +1,4 @@
-# ADR 003 — Pluggable storage backend
+# ADR 003 - Pluggable storage backend
 
 - **Status:** Proposed
 - **Date:** 2026-12-21

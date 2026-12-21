@@ -4,11 +4,11 @@ import type { StateReplay } from "../index.js";
 /**
  * StateReplay Express integration.
  *
- * `express` is an OPTIONAL peer dependency — it is imported here for types only
+ * `express` is an OPTIONAL peer dependency, it is imported here for types only
  * (erased at build), so this module adds no runtime dependency. The middleware
  * reads the live cache exclusively through the public API.
  *
- * ⚠️ Development/staging only, or guard it with the `authorize` option (or your
+ * Warning: Development/staging only, or guard it with the `authorize` option (or your
  * own authentication): the endpoints expose your workflow state. They never
  * expose the `secretKey`, the raw log file, or the lock file.
  */
@@ -27,7 +27,7 @@ export interface StateReplayMiddlewareOptions {
   /**
    * Called with the request before any endpoint under `basePath` runs. A
    * truthy result allows it; `false`, a thrown error, or a rejected promise
-   * fails closed with a generic `403 { error: "forbidden" }` — no state, no
+   * fails closed with a generic `403 { error: "forbidden" }`, no state, no
    * error details, no stack. Requests outside `basePath` never reach it.
    * Default: no gate (every matched request is allowed).
    */
@@ -54,10 +54,10 @@ function denyAccess(res: Response): void {
 /**
  * Build an Express middleware exposing read-only StateReplay endpoints:
  *
- * - `GET {basePath}/health`      → `getStats()` + `{ ok, ready }`
- * - `GET {basePath}/states`      → `{ states: Record<id, StatePayload> }`
- * - `GET {basePath}/states/:id`  → `{ id, state }` or 404
- * - `GET {basePath}/dashboard`   → inlined HTML (when `enableDashboard`)
+ * - `GET {basePath}/health`      -> `getStats()` + `{ ok, ready }`
+ * - `GET {basePath}/states`      -> `{ states: Record<id, StatePayload> }`
+ * - `GET {basePath}/states/:id`  -> `{ id, state }` or 404
+ * - `GET {basePath}/dashboard`   -> inlined HTML (when `enableDashboard`)
  *
  * When `options.authorize` is set, it gates all four endpoints: a falsy result,
  * a throw, or a rejected promise answers 403 without running any of them.
@@ -143,7 +143,7 @@ export function createStateReplayMiddleware<TData = Record<string, unknown>>(
     }
 
     // `authorize` gates every endpoint under basePath and fails closed: false,
-    // a throw, or a rejection all answer with the same fixed 403 — the
+    // a throw, or a rejection all answer with the same fixed 403, the
     // authorizer's own error (message or stack) never reaches the client.
     let decision: boolean | Promise<boolean>;
     try {
@@ -176,7 +176,7 @@ export function createStateReplayMiddleware<TData = Record<string, unknown>>(
 }
 
 /**
- * The dashboard, inlined as a string constant (NOT a shipped `.html` asset —
+ * The dashboard, inlined as a string constant (NOT a shipped `.html` asset -
  * tsup/tsc do not copy `.html` into `dist/`, which would break `./express` at
  * runtime). Client JS fetches `states` *relative* to its own URL, so it follows
  * a custom `basePath` automatically, and HTML-escapes all values to avoid XSS.

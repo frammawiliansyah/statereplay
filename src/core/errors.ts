@@ -28,7 +28,7 @@ export class StateReplayClosedError extends StateReplayError {}
  */
 export class StateReplayValidationError extends StateReplayError {}
 
-/** Payload decryption failed — wrong key, or a tampered/corrupt encrypted line. */
+/** Payload decryption failed: wrong key, or a tampered/corrupt encrypted line. */
 export class StateReplayDecryptError extends StateReplayError {}
 
 /** The log is held by another live process (or a non-stealable cross-host lock). */

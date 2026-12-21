@@ -1,5 +1,5 @@
 /**
- * StateReplay — basic usage.
+ * StateReplay, basic usage.
  *
  * Run it twice to see crash-resume in action:
  *
@@ -7,7 +7,7 @@
  *
  * The golden rule: persist PROCESSING *before* a dangerous side-effect and
  * SUCCESS *after* it completes, so a crash always leaves a durable record of
- * what was attempted — and a guarded step is never silently re-run.
+ * what was attempted, and a guarded step is never silently re-run.
  */
 import { createStateReplay } from "../src/index.js";
 
@@ -23,7 +23,7 @@ async function main(): Promise<void> {
   if (existing) {
     console.log(`Resuming ${id}: step=${existing.step} status=${existing.status}`);
     if (existing.status === "SUCCESS") {
-      console.log("Already completed on a previous run — nothing to do.");
+      console.log("Already completed on a previous run, nothing to do.");
       await replay.close();
       return;
     }

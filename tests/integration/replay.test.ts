@@ -17,7 +17,7 @@ afterEach(async () => {
 describe("integration: restart replay", () => {
   it("instance A writes a multi-step workflow, closes; instance B resumes to the same state", async () => {
     const dir = await tmp();
-    // Default options: fsync durability + advisory lock — the real production path.
+    // Default options: fsync durability + advisory lock, the real production path.
     const a = await createStateReplay({ storagePath: dir });
     await a.setState("transfer-001", { step: "INIT", status: "PENDING" });
     await a.setState("transfer-001", { step: "CEX_WITHDRAWAL", status: "PROCESSING" });

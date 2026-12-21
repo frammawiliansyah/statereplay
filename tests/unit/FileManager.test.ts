@@ -132,7 +132,7 @@ describe("FileManager", () => {
     expect(got.map((l) => l.raw)).toEqual(["one", "two", "three"]);
     expect(got.map((l) => l.isLast)).toEqual([false, false, true]);
     expect(got.map((l) => l.lineNumber)).toEqual([1, 2, 3]);
-    // A cleanly closed log ends with "\n" → no truncated tail.
+    // A cleanly closed log ends with "\n" -> no truncated tail.
     expect(got.map((l) => l.truncated)).toEqual([false, false, false]);
   });
 

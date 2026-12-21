@@ -26,7 +26,7 @@ export interface FileManagerOptions {
   durability?: Durability;
   /** Default: true. */
   lock?: boolean;
-  /** Default: 10_000 — a same-host lock whose PID is dead is stealable; an unreadable one only once this old. */
+  /** Default: 10_000, a same-host lock whose PID is dead is stealable; an unreadable one only once this old. */
   lockStaleMs?: number;
   /** Default: 0o600 (Unix only; no-op on Windows). */
   fileMode?: number;
@@ -34,7 +34,7 @@ export interface FileManagerOptions {
   dirMode?: number;
 }
 
-/** Contents of meta.json — non-secret storage metadata that lives next to the log. */
+/** Contents of meta.json, non-secret storage metadata that lives next to the log. */
 export interface StorageMeta {
   /** Format provenance marker. */
   format: "statereplay";
@@ -65,7 +65,7 @@ function errnoCode(err: unknown): string | undefined {
 
 /**
  * Filesystem I/O, durability, and the advisory lock.
- * Holds every `fs` call and zero business logic — parsing, encryption, and
+ * Holds every `fs` call and zero business logic, parsing, encryption, and
  * corrupt-line classification all live in StateReplay.
  */
 export class FileManager {
@@ -151,9 +151,9 @@ export class FileManager {
   /**
    * Stream the log via readline. Yields each raw line with a one-line lookahead so the
    * final line can be flagged. `truncated` is true only for a final line with no terminating
-   * newline (a crash mid-append) — that is what lets the caller treat *only* a genuinely
+   * newline (a crash mid-append), that is what lets the caller treat *only* a genuinely
    * truncated tail as a benign trailing partial, while a complete-but-corrupt final line is
-   * still real corruption (§7). FileManager stays free of parsing/decryption.
+   * still real corruption. FileManager stays free of parsing/decryption.
    */
   async *replayLines(): AsyncGenerator<{
     lineNumber: number;
@@ -229,7 +229,7 @@ export class FileManager {
   /**
    * Atomically replace the log with `lines` (each without a trailing newline), in order.
    * Crash-safe: a temp file in the same directory is written and fsynced in full, then
-   * renamed over the log and the directory fsynced — a crash at any point leaves either
+   * renamed over the log and the directory fsynced, a crash at any point leaves either
    * the old log (plus a stale temp, removed at next init) or the new one, never a mix.
    * Callers must ensure no appends are issued concurrently.
    */
@@ -470,7 +470,7 @@ export class FileManager {
         // a live process replaced it and this rm would evict the rightful holder.
         if ((await this.readLockRaw()) === snapshot) {
           await rm(this.lockPath, { force: true });
-          // Steal exactly once: a second EEXIST now means a live race → fail loud.
+          // Steal exactly once: a second EEXIST now means a live race -> fail loud.
           await this.tryAcquireLock(false);
           return;
         }
@@ -489,7 +489,7 @@ export class FileManager {
     }
   }
 
-  /** True when the on-disk lock record is ours — the only case where removing it is safe. */
+  /** True when the on-disk lock record is ours, the only case where removing it is safe. */
   private lockRecordIsOurs(raw: string): boolean {
     if (this.lockNonce === undefined) {
       return false;
@@ -510,7 +510,7 @@ export class FileManager {
     try {
       holder = JSON.parse(raw) as { pid?: unknown; hostname?: unknown };
     } catch {
-      // Unreadable/incomplete record (crash mid-creation) — stale only once old enough.
+      // Unreadable/incomplete record (crash mid-creation), stale only once old enough.
       return this.lockOlderThanStale();
     }
     const pid = typeof holder.pid === "number" ? holder.pid : undefined;
@@ -519,7 +519,7 @@ export class FileManager {
       return this.lockOlderThanStale();
     }
     if (host !== hostname()) {
-      // Different host — we cannot probe liveness, and never steal across hosts on age alone.
+      // Different host, we cannot probe liveness, and never steal across hosts on age alone.
       return false;
     }
     return !pidAlive(pid);

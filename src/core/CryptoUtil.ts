@@ -6,7 +6,7 @@ import { StateReplayDecryptError } from "./errors.js";
  *
  * AES-256-GCM (AEAD): every `encrypt` uses a fresh random 12-byte IV, so two
  * encryptions of identical plaintext are byte-different. The 16-byte auth tag
- * makes tampering detectable — a wrong key or corrupted ciphertext fails `final()`
+ * makes tampering detectable, a wrong key or corrupted ciphertext fails `final()`
  * and is surfaced as {@link StateReplayDecryptError}.
  */
 
@@ -40,7 +40,7 @@ export class CryptoUtil {
 
   /**
    * Associated data binds a ciphertext to the record that carries it. Without
-   * it, GCM only proves the payload is intact — not that it belongs here, so an
+   * it, GCM only proves the payload is intact, not that it belongs here, so an
    * attacker with file-write access could move a valid ciphertext under another
    * `id` and it would decrypt cleanly. Authenticating `v|id|ts` makes that swap
    * fail the tag check.

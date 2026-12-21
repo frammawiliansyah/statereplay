@@ -150,7 +150,7 @@ const replay = await createStateReplay({
 
 Each line's payload is encrypted with AES-256-GCM. You can pass a raw 32-byte key or a passphrase; a passphrase is stretched with scrypt using a random salt that's generated once and stored in `meta.json`. The salt doesn't need to be secret, so the only thing you actually have to protect is `secretKey`. Switch encryption on without a key and `init` throws `StateReplayConfigError`; point it at an existing log with the wrong key and you get `StateReplayDecryptError`.
 
-The record's `id` and timestamp are authenticated along with the payload, so a ciphertext can't be moved under a different `id` or replayed with a new timestamp — the tag check fails. And once a `secretKey` is configured, a plaintext line in that log is treated as corrupt rather than trusted, so nobody can inject state without the key.
+The record's `id` and timestamp are authenticated along with the payload, so a ciphertext can't be moved under a different `id` or replayed with a new timestamp, the tag check fails. And once a `secretKey` is configured, a plaintext line in that log is treated as corrupt rather than trusted, so nobody can inject state without the key.
 
 ## Express dashboard
 
@@ -186,9 +186,9 @@ app.use(
 );
 ```
 
-Anything that isn't a truthy result — `false`, a thrown error, a rejected promise — fails closed: no endpoint runs and the reply is a generic `403` with `{"error":"forbidden"}`, carrying none of your state and none of the error's own message or stack. Requests the middleware doesn't own (other paths, other methods) never reach `authorize`. Omit the option and the behaviour is exactly as before: open to anyone who can reach the port.
+Anything that isn't a truthy result, `false`, a thrown error, a rejected promise, fails closed: no endpoint runs and the reply is a generic `403` with `{"error":"forbidden"}`, carrying none of your state and none of the error's own message or stack. Requests the middleware doesn't own (other paths, other methods) never reach `authorize`. Omit the option and the behaviour is exactly as before: open to anyone who can reach the port.
 
-One caution: these endpoints hand out your workflow state, so keep them on dev/staging, gate them with `authorize`, or put them behind your own auth. They never expose `secretKey`, the raw log, or the lock file; the dashboard escapes every value before rendering it, responses are sent `no-store` with `nosniff`, and the page carries a CSP — but the state itself is yours to guard. Note that `/states` serves *decrypted* state, so exposing it publicly defeats at-rest encryption.
+One caution: these endpoints hand out your workflow state, so keep them on dev/staging, gate them with `authorize`, or put them behind your own auth. They never expose `secretKey`, the raw log, or the lock file; the dashboard escapes every value before rendering it, responses are sent `no-store` with `nosniff`, and the page carries a CSP, but the state itself is yours to guard. Note that `/states` serves *decrypted* state, so exposing it publicly defeats at-rest encryption.
 
 ## A fuller example: cross-exchange transfer
 
