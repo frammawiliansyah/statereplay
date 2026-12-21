@@ -98,7 +98,7 @@
     "@vitest/coverage-v8": "^2.1.0",
     "express": "^4.22.2",
     "mitata": "^1.0.0",
-    "tsup": "^8.3.0",
+    "tsup": "^9.0.0",
     "tsx": "^4.19.0",
     "typescript": "^5.6.0",
     "vitest": "^2.1.0"
