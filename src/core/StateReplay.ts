@@ -12,6 +12,7 @@ import type {
 } from "../types/index.js";
 import { CryptoUtil, type EncryptedBlob, GENESIS_HASH } from "./CryptoUtil.js";
 import { CURRENT_SCHEMA_VERSION, FileManager } from "./FileManager.js";
+import type { StorageBackend } from "./StorageBackend.js";
 import {
   StateReplayClosedError,
   StateReplayConfigError,
@@ -133,14 +134,17 @@ export interface StateReplay<TData = Record<string, unknown>> {
   ): boolean;
 }
 
+/** Set only for the duration of a synchronous constructor call by {@link createStateReplayWithBackend}. */
+let injectedBackend: StorageBackend | undefined;
+
 /**
  * Orchestrator: in-memory cache, public API, typed events, stats, lifecycle.
- * Holds zero raw `fs` calls, all I/O is delegated to {@link FileManager}.
+ * Holds zero raw `fs` calls, all I/O is delegated to a {@link StorageBackend}.
  */
 // biome-ignore lint/suspicious/noUnsafeDeclarationMerging: interface adds only typed on/once/off/emit overloads (typed-EventEmitter pattern).
 export class StateReplay<TData = Record<string, unknown>> extends EventEmitter {
   private readonly options: StateReplayOptions;
-  private readonly fileManager: FileManager;
+  private readonly fileManager: StorageBackend;
   private readonly tolerantReplay: boolean;
   private readonly encryptEnabled: boolean;
   private encryptionKey?: Buffer;
@@ -176,13 +180,15 @@ export class StateReplay<TData = Record<string, unknown>> extends EventEmitter {
       throw new StateReplayConfigError("historyLimit must be a non-negative integer");
     }
     this.historyLimit = historyLimit;
-    this.fileManager = new FileManager({
-      storagePath: options.storagePath,
-      logFileName: options.logFileName,
-      durability: options.durability,
-      lock: options.lock,
-      lockStaleMs: options.lockStaleMs,
-    });
+    this.fileManager =
+      injectedBackend ??
+      new FileManager({
+        storagePath: options.storagePath,
+        logFileName: options.logFileName,
+        durability: options.durability,
+        lock: options.lock,
+        lockStaleMs: options.lockStaleMs,
+      });
     if (options.autoInit === true) {
       // Advanced path: a failed init surfaces on the 'error' channel (see the factory docs).
       this.init().catch((err) => this.emit("error", toError(err)));
@@ -274,7 +280,7 @@ export class StateReplay<TData = Record<string, unknown>> extends EventEmitter {
     this.lastSeq = signed.nextSeq;
     this.lastHash = signed.nextHash;
     const line = signed.line;
-    // Issue the append NOW (synchronously) so concurrent setState calls reach FileManager in the
+    // Issue the append NOW (synchronously) so concurrent setState calls reach the storage backend in the
     // same tick and share a single group-committed fsync, that is what makes `fsync` viable as the
     // default. The cache/stat/event apply is still serialized in call order via writeQueue, and
     // never runs before this line's durability level is met.
@@ -853,6 +859,25 @@ export async function createStateReplay<TData = Record<string, unknown>>(
   options: StateReplayOptions,
 ): Promise<StateReplay<TData>> {
   const sr = new StateReplay<TData>({ ...options, autoInit: false });
+  await sr.init();
+  return sr;
+}
+
+/**
+ * Internal (not exported from the package entry point): like {@link createStateReplay}
+ * but on a caller-supplied storage backend. Used by tests; the public option is deferred.
+ */
+export async function createStateReplayWithBackend<TData = Record<string, unknown>>(
+  options: StateReplayOptions,
+  backend: StorageBackend,
+): Promise<StateReplay<TData>> {
+  injectedBackend = backend;
+  let sr: StateReplay<TData>;
+  try {
+    sr = new StateReplay<TData>({ ...options, autoInit: false });
+  } finally {
+    injectedBackend = undefined;
+  }
   await sr.init();
   return sr;
 }

@@ -14,7 +14,10 @@ import {
 import { hostname } from "node:os";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
+import type { ReplayLine, StorageBackend, StorageMeta } from "./StorageBackend.js";
 import { StateReplayLockError, StateReplayValidationError } from "./errors.js";
+
+export type { StorageMeta } from "./StorageBackend.js";
 
 export type Durability = "fsync" | "flush" | "none";
 
@@ -35,16 +38,6 @@ export interface FileManagerOptions {
   fileMode?: number;
   /** Default: 0o700 (Unix only; no-op on Windows). */
   dirMode?: number;
-}
-
-/** Contents of meta.json, non-secret storage metadata that lives next to the log. */
-export interface StorageMeta {
-  /** Format provenance marker. */
-  format: "statereplay";
-  schemaVersion: number;
-  createdAt: number;
-  /** base64 random salt for scrypt key derivation, generated once per deployment. */
-  kdfSalt: string;
 }
 
 interface PendingWrite {
@@ -71,7 +64,7 @@ function errnoCode(err: unknown): string | undefined {
  * Holds every `fs` call and zero business logic, parsing, encryption, and
  * corrupt-line classification all live in StateReplay.
  */
-export class FileManager {
+export class FileManager implements StorageBackend {
   private readonly storagePath: string;
   private readonly logFileName: string;
   private readonly logPath: string;
@@ -160,12 +153,7 @@ export class FileManager {
    * truncated tail as a benign trailing partial, while a complete-but-corrupt final line is
    * still real corruption. FileManager stays free of parsing/decryption.
    */
-  async *replayLines(): AsyncGenerator<{
-    lineNumber: number;
-    raw: string;
-    isLast: boolean;
-    truncated: boolean;
-  }> {
+  async *replayLines(): AsyncGenerator<ReplayLine> {
     if (!(await this.exists(this.logPath))) {
       return;
     }
