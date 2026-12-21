@@ -89,7 +89,8 @@ It's the wrong tool as a general-purpose database, for coordinating work across 
 | `getState(id)` | `Readonly<StatePayload> \| undefined` | A frozen deep clone, so reading it can't mutate the cache. |
 | `getAllStates()` | `ReadonlyMap<string, Readonly<StatePayload>>` | A snapshot of clones. |
 | `listIds()` | `string[]` | The ids currently held in memory. |
-| `getStats()` | `StateReplayStats` | `eventCount`, `idCount`, `logSizeBytes`, and friends. |
+| `getStats()` | `StateReplayStats` | `eventCount`, `idCount`, `logSizeBytes`, `compactions`, and friends. |
+| `compact()` | `Promise<CompactionResult>` | Rewrites the log to the latest line per id (atomic, crash-safe, works with encryption). Drops history. |
 | `close()` | `Promise<void>` | Drains pending writes, closes the file handle, releases the lock. |
 
 It's an `EventEmitter` too. You can listen for `ready`, `change` (`{ id, previous, current }`), `replayWarning` (`{ lineNumber, message, fatal }`), and `error`, all typed through the `StateReplay<TData>` generic.
@@ -161,7 +162,7 @@ If the process dies after the withdrawal's `SUCCESS` line has been flushed, the 
 No library is free, so here's what you're signing up for:
 
 - **Single host.** The lock is built on an `O_EXCL` lockfile, which isn't reliable on NFS and similar network filesystems. This is not a distributed lock.
-- **The log only grows.** It's append-only and replay is O(n) in the number of transitions. Compaction isn't built yet.
+- **The log grows until you compact it.** It's append-only and replay is O(n) in the number of transitions. Call `compact()` or set `autoCompact: { minBytes, ratio }` to keep only the latest line per id, but note that compaction permanently discards the older transitions. Writes pause briefly while it runs. See [ADR 005](./docs/adr/005-log-compaction.md).
 - **Recovery plays it safe.** If a crash truncates a `SUCCESS` line, replay falls back to the prior `PROCESSING`, so a guarded step runs again rather than getting skipped. That's intentional, but it does mean your steps need to be idempotent.
 - **Windows hardening is thinner.** The POSIX permission bits StateReplay sets are a no-op on Windows, so file access falls back to filesystem ACLs.
 

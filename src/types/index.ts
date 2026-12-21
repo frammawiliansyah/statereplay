@@ -45,6 +45,26 @@ export interface StateReplayOptions {
   autoInit?: boolean;
   /** Skip corrupt lines vs throw on interior corruption. Default: true (tolerant). */
   tolerantReplay?: boolean;
+  /**
+   * Compact the log automatically after a write once the log is at least `minBytes`
+   * AND total events / live ids exceeds `ratio`. Default: disabled.
+   */
+  autoCompact?: AutoCompactOptions;
+}
+
+export interface AutoCompactOptions {
+  /** Do not compact while the log is this size (bytes) or smaller. */
+  minBytes: number;
+  /** Compact when `eventCount / idCount` is greater than this (e.g. 2 = half the log is dead). */
+  ratio: number;
+}
+
+/** Outcome of a `compact()` call. */
+export interface CompactionResult {
+  eventsBefore: number;
+  eventsAfter: number;
+  bytesBefore: number;
+  bytesAfter: number;
 }
 
 export interface StateChangeEvent<TData = Record<string, unknown>> {
@@ -64,6 +84,8 @@ export interface StateReplayStats {
   lastReplayDurationMs: number;
   /** Timestamp of the last successful `setState`, or null if none yet. */
   lastWriteAt: number | null;
+  /** Number of completed log compactions by this instance. */
+  compactions: number;
 }
 
 /** Event map for the typed EventEmitter (see `StateReplay`). */

@@ -1,6 +1,16 @@
 import { randomBytes } from "node:crypto";
 import { createReadStream, readFileSync, unlinkSync } from "node:fs";
-import { type FileHandle, access, chmod, mkdir, open, readFile, rm, stat } from "node:fs/promises";
+import {
+  type FileHandle,
+  access,
+  chmod,
+  mkdir,
+  open,
+  readFile,
+  rename,
+  rm,
+  stat,
+} from "node:fs/promises";
 import { hostname } from "node:os";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
@@ -64,6 +74,7 @@ export class FileManager {
   private readonly logPath: string;
   private readonly metaPath: string;
   private readonly lockPath: string;
+  private readonly compactPath: string;
   private readonly durability: Durability;
   private readonly lockEnabled: boolean;
   private readonly lockStaleMs: number;
@@ -85,6 +96,7 @@ export class FileManager {
     this.logPath = join(this.storagePath, this.logFileName);
     this.metaPath = join(this.storagePath, "meta.json");
     this.lockPath = join(this.storagePath, `${this.logFileName}.lock`);
+    this.compactPath = join(this.storagePath, `${this.logFileName}.compact.tmp`);
     this.durability = options.durability ?? "fsync";
     this.lockEnabled = options.lock ?? true;
     this.lockStaleMs = options.lockStaleMs ?? 10_000;
@@ -201,6 +213,83 @@ export class FileManager {
       return (await stat(this.logPath)).size;
     } catch {
       return 0;
+    }
+  }
+
+  /** Remove a leftover compaction temp file (crash before the rename). Call only while holding the lock. */
+  async cleanupStaleCompaction(): Promise<void> {
+    await rm(this.compactPath, { force: true });
+  }
+
+  /** Wait until every append issued so far has been written (to the OS, at least). */
+  async drainWrites(): Promise<void> {
+    await this.drain();
+  }
+
+  /**
+   * Atomically replace the log with `lines` (each without a trailing newline), in order.
+   * Crash-safe: a temp file in the same directory is written and fsynced in full, then
+   * renamed over the log and the directory fsynced — a crash at any point leaves either
+   * the old log (plus a stale temp, removed at next init) or the new one, never a mix.
+   * Callers must ensure no appends are issued concurrently.
+   */
+  async replaceLog(lines: Iterable<string>): Promise<void> {
+    await this.drain();
+    await this.closeHandle();
+    try {
+      await this.writeCompactTemp(lines);
+      await this.commitCompactTemp();
+    } catch (err) {
+      await rm(this.compactPath, { force: true }).catch(() => {});
+      throw err;
+    }
+  }
+
+  /** Step 1 of {@link replaceLog}: write + fsync the full replacement into the temp file. */
+  private async writeCompactTemp(lines: Iterable<string>): Promise<void> {
+    const fh = await open(this.compactPath, "w", this.fileMode);
+    try {
+      let chunk: string[] = [];
+      let size = 0;
+      for (const line of lines) {
+        if (line.includes("\n")) {
+          throw new StateReplayValidationError(
+            "Refusing to write a log line containing a newline character",
+          );
+        }
+        chunk.push(line, "\n");
+        size += line.length + 1;
+        if (size >= 1 << 20) {
+          await fh.write(chunk.join(""));
+          chunk = [];
+          size = 0;
+        }
+      }
+      if (chunk.length > 0) {
+        await fh.write(chunk.join(""));
+      }
+      await fh.sync();
+    } finally {
+      await fh.close();
+    }
+    await this.chmodSafe(this.compactPath, this.fileMode);
+  }
+
+  /** Step 2 of {@link replaceLog}: the atomic switch-over, then make it durable. */
+  private async commitCompactTemp(): Promise<void> {
+    await rename(this.compactPath, this.logPath);
+    await this.fsyncDir();
+  }
+
+  private async closeHandle(): Promise<void> {
+    if (this.handle !== null) {
+      try {
+        await this.handle.datasync();
+      } catch {
+        // best-effort; the replacement is built from what replay read
+      }
+      await this.handle.close();
+      this.handle = null;
     }
   }
 

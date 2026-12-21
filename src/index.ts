@@ -26,6 +26,8 @@ export {
   StateReplayValidationError,
 } from "./core/errors.js";
 export type {
+  AutoCompactOptions,
+  CompactionResult,
   StateChangeEvent,
   StatePayload,
   StateReplayEventMap,
