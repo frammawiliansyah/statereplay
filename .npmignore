@@ -15,7 +15,6 @@ tsup.config.ts
 .editorconfig
 .nvmrc
 .npmignore
-lefthook.yml
 
 # Tooling / artifacts
 coverage/
