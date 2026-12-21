@@ -133,7 +133,22 @@ app.use(createStateReplayMiddleware(replay, { basePath: "/_statereplay", enableD
 | GET | `/_statereplay/states/:id` | one state, or `404` |
 | GET | `/_statereplay/dashboard` | a self-contained HTML page (auto-refreshes every 5s, filter by status) |
 
-One caution: these endpoints hand out your workflow state, so keep them on dev/staging or put them behind auth. They never expose `secretKey`, the raw log, or the lock file; the dashboard escapes every value before rendering it, responses are sent `no-store` with `nosniff`, and the page carries a CSP — but the state itself is yours to guard. Note that `/states` serves *decrypted* state, so exposing it publicly defeats at-rest encryption.
+### Guarding the endpoints
+
+`authorize` gates all four endpoints with a check of your own. It receives the request and may return `boolean` or `Promise<boolean>`:
+
+```ts
+app.use(
+  createStateReplayMiddleware(replay, {
+    basePath: "/_statereplay",
+    authorize: (req) => req.get("x-admin-key") === process.env.ADMIN_KEY,
+  }),
+);
+```
+
+Anything that isn't a truthy result — `false`, a thrown error, a rejected promise — fails closed: no endpoint runs and the reply is a generic `403` with `{"error":"forbidden"}`, carrying none of your state and none of the error's own message or stack. Requests the middleware doesn't own (other paths, other methods) never reach `authorize`. Omit the option and the behaviour is exactly as before: open to anyone who can reach the port.
+
+One caution: these endpoints hand out your workflow state, so keep them on dev/staging, gate them with `authorize`, or put them behind your own auth. They never expose `secretKey`, the raw log, or the lock file; the dashboard escapes every value before rendering it, responses are sent `no-store` with `nosniff`, and the page carries a CSP — but the state itself is yours to guard. Note that `/states` serves *decrypted* state, so exposing it publicly defeats at-rest encryption.
 
 ## A fuller example: cross-exchange transfer
 
