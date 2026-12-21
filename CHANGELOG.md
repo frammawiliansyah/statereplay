@@ -1,5 +1,20 @@
 # statereplay
 
+## 0.4.0
+
+### Minor Changes
+
+- ebd6ebb: Add a log integrity chain (ADR 004): every line now carries a sequence number and a chained digest (HMAC-SHA256 with a domain-separated key derived from `secretKey` when one is set, plain SHA-256 otherwise). Replay verifies the chain, so deleted, duplicated or reordered lines are detected and handled by the existing `tolerantReplay` rule. `compact()` re-chains the log from a checkpoint line.
+
+  Upgrade note: `meta.json` moves to schema version 2. Existing v1 logs are read as before and start chaining from the next append, but once a log has been written by this version, older versions of statereplay can no longer read it. Upgrade every process that shares a log before relying on it, and do not roll back after the first write.
+
+- cb114e7: ### Express integration
+
+  - `createStateReplayMiddleware` accepts an `authorize` option: `authorize?: (req) => boolean | Promise<boolean>`. It gates every endpoint under `basePath` (`health`, `states`, `states/:id`, `dashboard`). A request is served only when the callback resolves truthy; returning `false`, throwing, or rejecting fails closed with a generic `403 {"error":"forbidden"}`, no workflow state, no error message, no stack. Requests the middleware doesn't own (other paths or methods) never reach the callback, and omitting `authorize` keeps the previous behaviour unchanged.
+
+- 5a9683c: Add log compaction: `compact()` atomically rewrites the log to the latest line per id (crash-safe, encryption-compatible, on-disk format unchanged), an `autoCompact: { minBytes, ratio }` option, and a `compactions` stat. Stale compaction temp files are cleaned up at init.
+- 1accd92: Add `runStep(id, step, fn, opts?)`, run a step at most once across crashes (skips `fn` and returns the stored data if the step already SUCCEEDED/COMPLETED, otherwise records PROCESSING -> SUCCESS/FAILED). Add `listByStatus(status)`, `getIncomplete()`, and an in-memory `getHistory(id)` bounded by the new `historyLimit` option (default 50, rebuilt on replay). Document `StatePayload.meta`. The on-disk log format is unchanged.
+
 ## 0.3.0
 
 ### Minor Changes
